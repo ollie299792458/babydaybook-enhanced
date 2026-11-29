@@ -10,6 +10,7 @@ import {
 } from "../src/analytics";
 import { localTimeMs, splitIntervalByLocalDay } from "../src/time";
 import { estimateWhoPercentile, WHO_BOYS_WEIGHT_KG, whoCurvesSeries } from "../src/who";
+import { buildStandardCurves, estimatePercentileForStandard } from "../src/growthStandards";
 
 const ROOT = path.resolve(__dirname, "..");
 
@@ -104,6 +105,35 @@ describe("action durations & WHO percentiles", () => {
     expect(slope).not.toBeNull();
     expect(slope!.g_per_day).toBeCloseTo(30, 0);
     expect(slope!.error_g_per_day).toBeLessThan(2);
+  });
+
+  it("supports UK-WHO, WHO, CDC 2000, and specialized Newborn curves", () => {
+    // CDC 2000 boys at birth: median 3.53 kg, p3 2.36 kg, p97 4.45 kg
+    expect(estimatePercentileForStandard(3.53, 0, "weight", "cdc-infant")).toBeCloseTo(50, 0);
+    expect(estimatePercentileForStandard(2.36, 0, "weight", "cdc-infant")).toBeCloseTo(3, 0);
+    expect(estimatePercentileForStandard(4.45, 0, "weight", "cdc-infant")).toBeCloseTo(97, 0);
+
+    // UK-WHO has 0-2w gap + UK90 birth reference + 9 RCPCH centiles (0.4..99.6)
+    const uk = buildStandardCurves(12, "weight", "uk-who-infant", "standard");
+    expect(uk.meta.hasBirthGap).toBe(true);
+    expect(uk.birthRefPoints.length).toBe(9);
+    expect(uk.lines.map((l) => l.pct)).toEqual([0.4, 2, 9, 25, 50, 75, 91, 98, 99.6]);
+    expect(uk.lines[0].points[0].week).toBeGreaterThanOrEqual(2);
+
+    // Newborn view zooms to <= 4.5w
+    const ukNb = buildStandardCurves(12, "weight", "uk-who-newborn", "standard+deciles");
+    expect(ukNb.meta.isNewbornView).toBe(true);
+    expect(ukNb.xMaxWeeks).toBeLessThanOrEqual(5);
+
+    // Strict monotonicity across standards at end of 13w curve
+    for (const std of ["uk-who-infant", "who-infant", "cdc-infant"] as const) {
+      const built = buildStandardCurves(13, "weight", std, "standard+deciles");
+      for (let i = 1; i < built.lines.length; i++) {
+        const prev = built.lines[i - 1].points.at(-1)!.value;
+        const cur = built.lines[i].points.at(-1)!.value;
+        expect(cur).toBeGreaterThan(prev);
+      }
+    }
   });
 });
 

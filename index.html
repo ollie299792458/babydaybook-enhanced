@@ -220,10 +220,28 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2>Growth Curve vs WHO Boys Percentiles</h2>
-                <p class="card-desc">Shaded bands show WHO 3rd–97th (outer) and 15th–85th (inner) with dashed 50th median. Error whiskers reflect ±20g (clinical/HV) vs ±150g–250g (home).</p>
+                <h2 id="growthChartTitle">Growth Curve vs UK-WHO Boys Percentiles</h2>
+                <p class="card-desc" id="growthChartDesc">UK90 birth reference at W0, 0–2w postnatal weight-loss gap, and WHO 2006 centiles from W2+.</p>
               </div>
               <div class="controls-block">
+                <select id="growthStandardSelect" class="select-control" aria-label="Growth percentile standard">
+                  <optgroup label="UK (RCPCH Red Book)">
+                    <option value="uk-who-infant">UK-WHO Infant (0–6m · Red Book)</option>
+                    <option value="uk-who-newborn">UK-WHO Newborn (0–4w · Loss &amp; Regain)</option>
+                  </optgroup>
+                  <optgroup label="WHO (Global)">
+                    <option value="who-infant">WHO 2006 Infant (0–6m · Global)</option>
+                    <option value="who-newborn">WHO 2006 Newborn (0–4w · Early Infancy)</option>
+                  </optgroup>
+                  <optgroup label="CDC (US)">
+                    <option value="cdc-infant">CDC 2000 Infant (0–6m · US)</option>
+                  </optgroup>
+                </select>
+                <select id="centileModeSelect" class="select-control" aria-label="Centile lines display">
+                  <option value="standard+deciles">Standard + 10% Lines</option>
+                  <option value="standard">Standard Centiles Only</option>
+                  <option value="deciles">Every 10% Only</option>
+                </select>
                 <div class="segmented" id="weightSourceSelector">
                   <button type="button" class="seg-btn active" data-source="all">All (Error Bars)</button>
                   <button type="button" class="seg-btn" data-source="hv">Health Visitor</button>
@@ -236,6 +254,7 @@
                 </div>
               </div>
             </div>
+            <div class="newborn-banner" id="newbornBanner" hidden></div>
             <div class="legend-inline" style="margin-bottom:8px" id="growthLegend">
               <span><i class="diamond-swatch" style="background:#0F766E"></i>Health Visitor (±20g)</span>
               <span><i class="dot" style="background:#D9467A"></i>Other Clinical (±20g)</span>
