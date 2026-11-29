@@ -1,0 +1,883 @@
+import type {
+  ActogramDay,
+  FeedIntervalWeek,
+  GrowthPoint,
+  SleepDaily,
+  WeightGainInterval,
+  WhoCurvePoint,
+} from "./types";
+
+export type WeightSourceFilter = "all" | "hv" | "clinical";
+
+export const ACTOGRAM_LAYER_DEFS = [
+  { key: "sleeping", label: "Sleep", color: "#5B8E3A" },
+  { key: "breastfeeding", label: "Breastfeeding", color: "#D9467A" },
+  { key: "bottle", label: "Bottle", color: "#1E88E5" },
+  { key: "diaper_change", label: "Diaper", color: "#26A69A" },
+  { key: "walking_outside", label: "Walk", color: "#458B88" },
+  { key: "tummy_time", label: "Tummy Time", color: "#E6A100" },
+  { key: "bath", label: "Bath", color: "#2962FF" },
+  { key: "medicine", label: "Medicine", color: "#E53935" },
+] as const;
+
+type HoverFn = (mx: number, my: number) => string | null;
+const hoverRegistries = new WeakMap<HTMLCanvasElement, HoverFn>();
+let tooltipNode: HTMLElement | null = null;
+
+export function setTooltipElement(el: HTMLElement): void {
+  tooltipNode = el;
+}
+
+export function cssVar(name: string): string {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+export function escapeHtml(str: unknown): string {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+export function formatHours(h: number): string {
+  const hrs = Math.floor(h);
+  const mins = Math.round((h - hrs) * 60);
+  return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+}
+
+export function formatClock(h: number): string {
+  const totalMin = Math.round(h * 60) % 1440;
+  const hh = Math.floor(totalMin / 60);
+  const mm = totalMin % 60;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+function showTooltip(clientX: number, clientY: number, html: string): void {
+  if (!tooltipNode) return;
+  tooltipNode.innerHTML = html;
+  tooltipNode.hidden = false;
+  const pad = 14;
+  const rect = tooltipNode.getBoundingClientRect();
+  let left = clientX + pad;
+  let top = clientY + pad;
+  if (left + rect.width > window.innerWidth - 10) {
+    left = Math.max(10, clientX - rect.width - pad);
+  }
+  if (top + rect.height > window.innerHeight - 10) {
+    top = Math.max(10, clientY - rect.height - pad);
+  }
+  tooltipNode.style.left = `${left}px`;
+  tooltipNode.style.top = `${top}px`;
+}
+
+function hideTooltip(): void {
+  if (tooltipNode) tooltipNode.hidden = true;
+}
+
+function getCanvas(id: string): HTMLCanvasElement {
+  const el = document.getElementById(id);
+  if (!(el instanceof HTMLCanvasElement)) {
+    throw new Error(`Canvas element #${id} not found`);
+  }
+  return el;
+}
+
+function setupCanvas(canvas: HTMLCanvasElement): {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+} {
+  const parent = canvas.parentElement;
+  const rect = parent ? parent.getBoundingClientRect() : canvas.getBoundingClientRect();
+  const w = Math.max(300, Math.floor(rect.width));
+  const h = Math.max(200, Math.floor(rect.height));
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2D canvas context unavailable");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function attachHover(canvas: HTMLCanvasElement, onHover: HoverFn): void {
+  hoverRegistries.set(canvas, onHover);
+  if (canvas.dataset.hoverBound) return;
+  canvas.dataset.hoverBound = "1";
+  canvas.addEventListener("mousemove", (ev) => {
+    const fn = hoverRegistries.get(canvas);
+    if (!fn) return;
+    const rect = canvas.getBoundingClientRect();
+    const html = fn(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (html) showTooltip(ev.clientX, ev.clientY, html);
+    else hideTooltip();
+  });
+  canvas.addEventListener("mouseleave", hideTooltip);
+}
+
+function parseDaytimeHours(rangeStr: string): [number, number] {
+  const parts = (rangeStr || "08:00-21:30").split("-");
+  const toH = (s: string) => {
+    const [hh, mm] = s.split(":").map(Number);
+    return hh + (mm || 0) / 60;
+  };
+  return [toH(parts[0]), toH(parts[1])];
+}
+
+export function renderActogram(
+  canvasId: string,
+  rows: ActogramDay[],
+  daytimeRange: string,
+  activeLayers: Set<string>,
+  showMilestones: boolean
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!rows.length) return;
+
+  const pad = { left: 78, right: showMilestones ? 140 : 20, top: 24, bottom: 28 };
+  const plotW = Math.max(100, w - pad.left - pad.right);
+  const plotH = Math.max(100, h - pad.top - pad.bottom);
+  const rowH = plotH / rows.length;
+  const [dayStartH, dayEndH] = parseDaytimeHours(daytimeRange);
+
+  ctx.fillStyle = cssVar("--night-band");
+  ctx.fillRect(pad.left, pad.top, (dayStartH / 24) * plotW, plotH);
+  ctx.fillRect(pad.left + (dayEndH / 24) * plotW, pad.top, ((24 - dayEndH) / 24) * plotW, plotH);
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.lineWidth = 1;
+  ctx.font = "11px sans-serif";
+  ctx.fillStyle = cssVar("--muted");
+  ctx.textAlign = "center";
+  for (let hr = 0; hr <= 24; hr += 2) {
+    const x = pad.left + (hr / 24) * plotW;
+    ctx.beginPath();
+    ctx.moveTo(x, pad.top);
+    ctx.lineTo(x, pad.top + plotH);
+    ctx.stroke();
+    ctx.fillText(`${String(hr).padStart(2, "0")}:00`, x, pad.top + plotH + 16);
+  }
+
+  const colorMap: Record<string, string> = {};
+  for (const d of ACTOGRAM_LAYER_DEFS) colorMap[d.key] = d.color;
+  const labelStep = rows.length > 45 ? 7 : rows.length > 20 ? 3 : 1;
+
+  rows.forEach((row, idx) => {
+    const y = pad.top + idx * rowH;
+
+    if (row.week_num % 2 === 0) {
+      ctx.fillStyle = "rgba(128,128,128,0.03)";
+      ctx.fillRect(pad.left, y, plotW, rowH);
+    }
+
+    if (idx % labelStep === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.textAlign = "right";
+      ctx.font = "10.5px sans-serif";
+      ctx.fillText(`D${row.day_num} · ${row.date.slice(5)}`, pad.left - 8, y + Math.min(rowH * 0.72, 11));
+    }
+
+    const barH = Math.max(2, rowH * 0.76);
+    const barY = y + (rowH - barH) / 2;
+
+    for (const ev of row.events) {
+      if (!activeLayers.has(ev.type)) continue;
+      ctx.fillStyle = colorMap[ev.type] || "#888";
+      const x1 = pad.left + (ev.start_h / 24) * plotW;
+      const x2 = pad.left + (ev.end_h / 24) * plotW;
+      if (ev.type === "sleeping") {
+        ctx.globalAlpha = 0.78;
+        ctx.fillRect(x1, barY, Math.max(1.8, x2 - x1), barH);
+      } else if (ev.type === "breastfeeding" || ev.type === "walking_outside" || ev.type === "tummy_time") {
+        ctx.globalAlpha = 0.92;
+        ctx.fillRect(x1, barY + barH * 0.15, Math.max(2.2, x2 - x1), Math.max(2, barH * 0.7));
+      } else {
+        ctx.globalAlpha = 0.95;
+        const r = Math.min(3.5, Math.max(1.8, rowH * 0.34));
+        ctx.beginPath();
+        ctx.arc(x1, y + rowH / 2, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    if (showMilestones && row.milestones.length) {
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y + rowH / 2);
+      ctx.lineTo(pad.left + plotW, y + rowH / 2);
+      ctx.stroke();
+
+      ctx.fillStyle = "#d97706";
+      ctx.textAlign = "left";
+      ctx.font = "bold 10px sans-serif";
+      const txt = `★ ${row.milestones[0]}`.slice(0, 22);
+      ctx.fillText(txt, pad.left + plotW + 6, y + Math.min(rowH * 0.75, 11));
+    }
+  });
+
+  attachHover(canvas, (mx, my) => {
+    if (mx < pad.left || mx > pad.left + plotW || my < pad.top || my > pad.top + plotH) return null;
+    const rowIdx = Math.min(rows.length - 1, Math.max(0, Math.floor((my - pad.top) / rowH)));
+    const row = rows[rowIdx];
+    const hour = ((mx - pad.left) / plotW) * 24;
+    const near = row.events.filter(
+      (ev) => activeLayers.has(ev.type) && hour >= ev.start_h - 0.35 && hour <= ev.end_h + 0.35
+    );
+    const lines = [`<strong>Day ${row.day_num} (${row.date}) · ${formatClock(hour)}</strong>`];
+    if (row.milestones.length) {
+      lines.push(`<div style="color:#fbbf24">★ ${escapeHtml(row.milestones.join(" | "))}</div>`);
+    }
+    if (!near.length) {
+      lines.push(`<div style="opacity:.75">Awake / no active layer event</div>`);
+    } else {
+      for (const ev of near.slice(0, 6)) {
+        const meta = ACTOGRAM_LAYER_DEFS.find((d) => d.key === ev.type);
+        const dur = ev.dur_min > 0 ? ` (${Math.round(ev.dur_min)} min)` : ev.volume ? ` (${ev.volume} mL)` : "";
+        const grp = ev.group ? ` [${ev.group}]` : "";
+        lines.push(`<div>• ${escapeHtml(meta?.label || ev.type)}: ${formatClock(ev.start_h)}–${formatClock(ev.end_h)}${dur}${escapeHtml(grp)}</div>`);
+      }
+    }
+    return lines.join("");
+  });
+}
+
+export function renderDualLineChart<T>(
+  canvasId: string,
+  seriesA: T[],
+  seriesB: T[],
+  opts: {
+    labelA: string;
+    labelB: string;
+    colorA: string;
+    colorB: string;
+    val: (p: T) => number;
+    formatY: (v: number) => string;
+    minMax?: number;
+  }
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = { left: 48, right: 18, top: 24, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const maxVal = Math.max(opts.minMax || 1, ...seriesA.map(opts.val), ...seriesB.map(opts.val)) * 1.12;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxVal / 4) * i;
+    const y = pad.top + plotH - (v / maxVal) * plotH;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(opts.formatY(v), pad.left - 6, y + 4);
+  }
+
+  ctx.textAlign = "center";
+  for (let hr = 0; hr < 24; hr += 3) {
+    const x = pad.left + (hr / 23) * plotW;
+    ctx.fillText(`${String(hr).padStart(2, "0")}h`, x, pad.top + plotH + 18);
+  }
+
+  const drawSeries = (pts: T[], color: string, dashed: boolean) => {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    if (dashed) ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const x = pad.left + (idx / 23) * plotW;
+      const y = pad.top + plotH - (opts.val(p) / maxVal) * plotH;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  drawSeries(seriesA, opts.colorA, true);
+  drawSeries(seriesB, opts.colorB, false);
+
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillStyle = opts.colorA;
+  ctx.fillText(`-- ${opts.labelA}`, pad.left + plotW - 125, pad.top - 8);
+  ctx.fillStyle = opts.colorB;
+  ctx.fillText(`— ${opts.labelB}`, pad.left + plotW, pad.top - 8);
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const hr = Math.min(23, Math.max(0, Math.round(((mx - pad.left) / plotW) * 23)));
+    return `<strong>${String(hr).padStart(2, "0")}:00–${String(hr).padStart(2, "0")}:59</strong>
+      <div>${escapeHtml(opts.labelA)}: ${opts.formatY(opts.val(seriesA[hr]))}</div>
+      <div>${escapeHtml(opts.labelB)}: ${opts.formatY(opts.val(seriesB[hr]))}</div>`;
+  });
+}
+
+export interface StackedSeriesDef {
+  key: string;
+  label: string;
+  color: string;
+}
+
+export function renderStackedBarChart(
+  canvasId: string,
+  rows: Array<Record<string, unknown>>,
+  seriesDefs: StackedSeriesDef[],
+  opts: {
+    lineKey?: string;
+    lineColor?: string;
+    rightLine?: { key: string; color: string };
+    lineLabel?: string;
+    milestoneDates?: Set<string>;
+    showMilestones?: boolean;
+    formatY?: (v: number) => string;
+    formatTooltipVal?: (v: number) => string;
+    formatLineVal?: (v: number) => string;
+  } = {}
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!rows.length) return;
+
+  const pad = { left: 48, right: opts.rightLine ? 44 : 18, top: 20, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const numAt = (r: Record<string, unknown>, key: string): number => Number(r[key] ?? 0);
+  const totals = rows.map((r) => seriesDefs.reduce((acc, s) => acc + numAt(r, s.key), 0));
+  const lineVals = opts.lineKey ? rows.map((r) => numAt(r, opts.lineKey!)) : [];
+  const maxY = Math.max(1, ...totals, ...(opts.rightLine ? [] : lineVals)) * 1.12;
+  const maxRight = opts.rightLine
+    ? Math.max(1, ...rows.map((r) => numAt(r, opts.rightLine!.key))) * 1.15
+    : 1;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxY / 4) * i;
+    const y = pad.top + plotH - (v / maxY) * plotH;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(opts.formatY ? opts.formatY(v) : v.toFixed(0), pad.left - 6, y + 4);
+  }
+
+  const slotW = plotW / rows.length;
+  const barW = Math.max(2, slotW * 0.72);
+  const labelEvery = Math.max(1, Math.ceil(rows.length / 8));
+
+  rows.forEach((r, idx) => {
+    const x = pad.left + idx * slotW + (slotW - barW) / 2;
+    let curY = pad.top + plotH;
+    for (const s of seriesDefs) {
+      const val = numAt(r, s.key);
+      if (val <= 0) continue;
+      const segH = (val / maxY) * plotH;
+      ctx.fillStyle = s.color;
+      ctx.fillRect(x, curY - segH, barW, segH);
+      curY -= segH;
+    }
+
+    const dStr = String(r.date ?? "");
+    if (opts.showMilestones && opts.milestoneDates?.has(dStr)) {
+      ctx.fillStyle = "#d97706";
+      ctx.font = "11px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("★", x + barW / 2, pad.top + 10);
+    }
+
+    if (idx % labelEvery === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10.5px sans-serif";
+      ctx.textAlign = "center";
+      const lbl = String(r.label ?? r.date ?? "");
+      ctx.fillText(lbl.slice(-5), x + barW / 2, pad.top + plotH + 17);
+    }
+  });
+
+  const lineSpec = opts.rightLine || (opts.lineKey ? { key: opts.lineKey, color: opts.lineColor || "#d97706" } : null);
+  if (lineSpec) {
+    const denom = opts.rightLine ? maxRight : maxY;
+    ctx.strokeStyle = lineSpec.color;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    rows.forEach((r, idx) => {
+      const x = pad.left + idx * slotW + slotW / 2;
+      const y = pad.top + plotH - (numAt(r, lineSpec.key) / denom) * plotH;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    if (opts.rightLine) {
+      ctx.fillStyle = lineSpec.color;
+      ctx.font = "11px sans-serif";
+      ctx.textAlign = "left";
+      for (let i = 0; i <= 4; i++) {
+        const v = (maxRight / 4) * i;
+        const y = pad.top + plotH - (v / maxRight) * plotH;
+        ctx.fillText(v.toFixed(0), pad.left + plotW + 6, y + 4);
+      }
+    }
+  }
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const r = rows[idx];
+    const parts = [`<strong>${escapeHtml(r.date || r.label)}</strong>`];
+    for (const s of seriesDefs) {
+      const val = numAt(r, s.key);
+      parts.push(`<div>• ${escapeHtml(s.label)}: ${opts.formatTooltipVal ? opts.formatTooltipVal(val) : val}</div>`);
+    }
+    if (lineSpec) {
+      const lv = numAt(r, lineSpec.key);
+      parts.push(`<div>• ${escapeHtml(opts.lineLabel || "Trend")}: ${opts.formatLineVal ? opts.formatLineVal(lv) : lv}</div>`);
+    }
+    return parts.join("");
+  });
+}
+
+export function renderLongestStretchChart(canvasId: string, rows: SleepDaily[]): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!rows.length) return;
+
+  const pad = { left: 44, right: 16, top: 20, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+  const maxH = Math.max(4, ...rows.map((r) => r.longest_stretch_min / 60)) * 1.15;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxH / 4) * i;
+    const y = pad.top + plotH - (v / maxH) * plotH;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${v.toFixed(1)}h`, pad.left - 6, y + 4);
+  }
+
+  ctx.beginPath();
+  rows.forEach((r, idx) => {
+    const x = pad.left + (idx / Math.max(1, rows.length - 1)) * plotW;
+    const y = pad.top + plotH - (r.longest_stretch_min / 60 / maxH) * plotH;
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = "#38598B";
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+
+  rows.forEach((r, idx) => {
+    const x = pad.left + (idx / Math.max(1, rows.length - 1)) * plotW;
+    const y = pad.top + plotH - (r.longest_stretch_min / 60 / maxH) * plotH;
+    ctx.fillStyle = r.longest_stretch_min >= 240 ? "#d97706" : "#38598B";
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.fill();
+    if (idx % Math.max(1, Math.ceil(rows.length / 7)) === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.textAlign = "center";
+      ctx.fillText(r.date.slice(5), x, pad.top + plotH + 17);
+    }
+  });
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.round(((mx - pad.left) / plotW) * (rows.length - 1))));
+    const r = rows[idx];
+    return `<strong>${r.date}</strong><div>Longest stretch: ${formatHours(r.longest_stretch_min / 60)}</div>`;
+  });
+}
+
+export function renderFeedIntervalChart(canvasId: string, rows: FeedIntervalWeek[]): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!rows.length) return;
+
+  const pad = { left: 46, right: 16, top: 24, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+  const maxY = Math.max(3, ...rows.map((r) => Math.max(r.avg_h, r.median_h))) * 1.15;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxY / 4) * i;
+    const y = pad.top + plotH - (v / maxY) * plotH;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${v.toFixed(1)}h`, pad.left - 6, y + 4);
+  }
+
+  const drawCurve = (key: "avg_h" | "median_h", color: string, dashed: boolean) => {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.4;
+    if (dashed) ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    rows.forEach((r, idx) => {
+      const x = pad.left + (idx / Math.max(1, rows.length - 1)) * plotW;
+      const y = pad.top + plotH - (r[key] / maxY) * plotH;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  drawCurve("avg_h", "#94a3b8", true);
+  drawCurve("median_h", "#D9467A", false);
+
+  rows.forEach((r, idx) => {
+    const x = pad.left + (idx / Math.max(1, rows.length - 1)) * plotW;
+    ctx.fillStyle = cssVar("--muted");
+    ctx.textAlign = "center";
+    ctx.fillText(r.label, x, pad.top + plotH + 17);
+  });
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#D9467A";
+  ctx.fillText("— Median (h)", pad.left + plotW, pad.top - 8);
+  ctx.fillStyle = "#94a3b8";
+  ctx.fillText("-- Mean (h)", pad.left + plotW - 95, pad.top - 8);
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.round(((mx - pad.left) / plotW) * (rows.length - 1))));
+    const r = rows[idx];
+    return `<strong>${r.label} (${r.count} intervals)</strong>
+      <div>Median: ${r.median_h} h</div>
+      <div>Mean: ${r.avg_h} h</div>`;
+  });
+}
+
+export function renderGrowthWhoChart(
+  canvasId: string,
+  pts: GrowthPoint[],
+  curves: WhoCurvePoint[],
+  unit: string,
+  sourceFilter: WeightSourceFilter = "all"
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = { left: 52, right: 24, top: 22, bottom: 34 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const isWeight = unit === "kg";
+  const visiblePts = !isWeight
+    ? pts
+    : pts.filter((p) => {
+        if (sourceFilter === "hv") return p.source === "health_visitor";
+        if (sourceFilter === "clinical") {
+          return p.source === "health_visitor" || p.source === "clinical";
+        }
+        return true;
+      });
+
+  const maxW = Math.max(12, ...curves.map((c) => c.week), ...visiblePts.map((p) => p.age_weeks));
+  const allVals = [...curves.flatMap((c) => [c.p3, c.p97]), ...visiblePts.map((p) => p.value)];
+  const minV = Math.floor(Math.min(...allVals) * 0.94 * 10) / 10;
+  const maxV = Math.ceil(Math.max(...allVals) * 1.04 * 10) / 10;
+
+  const xOf = (wk: number) => pad.left + (wk / maxW) * plotW;
+  const yOf = (val: number) => pad.top + plotH - ((val - minV) / Math.max(0.1, maxV - minV)) * plotH;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 5; i++) {
+    const v = minV + ((maxV - minV) / 5) * i;
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${v.toFixed(1)} ${unit}`, pad.left - 6, y + 4);
+  }
+
+  ctx.textAlign = "center";
+  for (let wk = 0; wk <= Math.floor(maxW); wk += 2) {
+    ctx.fillText(`W${wk}`, xOf(wk), pad.top + plotH + 18);
+  }
+
+  const fillBand = (lowKey: "p3" | "p15", highKey: "p97" | "p85", fillStyle: string) => {
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    curves.forEach((c, idx) => {
+      const x = xOf(c.week);
+      const y = yOf(c[highKey]);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    for (let i = curves.length - 1; i >= 0; i--) {
+      ctx.lineTo(xOf(curves[i].week), yOf(curves[i][lowKey]));
+    }
+    ctx.closePath();
+    ctx.fill();
+  };
+
+  fillBand("p3", "p97", "rgba(47, 111, 94, 0.10)");
+  fillBand("p15", "p85", "rgba(47, 111, 94, 0.16)");
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(47, 111, 94, 0.7)";
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  curves.forEach((c, idx) => {
+    const x = xOf(c.week);
+    const y = yOf(c.p50);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  // Connect calibrated clinical points (or HV-only if filtered to HV) so noisy home points do not zigzag the curve
+  const linePts = isWeight
+    ? visiblePts.filter((p) =>
+        sourceFilter === "hv"
+          ? p.source === "health_visitor"
+          : p.source === "health_visitor" || p.source === "clinical"
+      )
+    : visiblePts;
+
+  if (linePts.length >= 2) {
+    ctx.strokeStyle = isWeight ? "#0F766E" : "#d9467a";
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    linePts.forEach((p, idx) => {
+      const x = xOf(p.age_weeks);
+      const y = yOf(p.value);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  for (const p of visiblePts) {
+    const x = xOf(p.age_weeks);
+    const y = yOf(p.value);
+    const errKg = p.error_kg ?? 0;
+
+    if (isWeight && errKg > 0) {
+      const yTop = yOf(p.value + errKg);
+      const yBot = yOf(p.value - errKg);
+      ctx.strokeStyle =
+        p.source === "health_visitor" || p.source === "clinical"
+          ? "rgba(15, 118, 110, 0.45)"
+          : "rgba(100, 116, 139, 0.45)";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(x, yTop);
+      ctx.lineTo(x, yBot);
+      ctx.moveTo(x - 3, yTop);
+      ctx.lineTo(x + 3, yTop);
+      ctx.moveTo(x - 3, yBot);
+      ctx.lineTo(x + 3, yBot);
+      ctx.stroke();
+    }
+
+    if (isWeight && p.source === "health_visitor") {
+      ctx.fillStyle = "#0F766E";
+      ctx.beginPath();
+      ctx.moveTo(x, y - 6);
+      ctx.lineTo(x + 6, y);
+      ctx.lineTo(x, y + 6);
+      ctx.lineTo(x - 6, y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    } else if (!isWeight || p.source === "clinical") {
+      ctx.fillStyle = "#d9467a";
+      ctx.beginPath();
+      ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = cssVar("--surface");
+      ctx.beginPath();
+      ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#64748b";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+  }
+
+  const sourceLabels: Record<string, string> = {
+    health_visitor: "Health Visitor (calibrated)",
+    clinical: "Clinical / Midwife / Birth",
+    home: "Home weigh-in",
+    uncertain: "Home weigh-in (semi-accurate)",
+  };
+
+  attachHover(canvas, (mx, my) => {
+    let best: GrowthPoint | null = null;
+    let bestDist = 24;
+    for (const p of visiblePts) {
+      const dist = Math.hypot(mx - xOf(p.age_weeks), my - yOf(p.value));
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = p;
+      }
+    }
+    if (!best) return null;
+    const errLine =
+      isWeight && best.error_kg != null
+        ? `<div>${escapeHtml(sourceLabels[best.source || "home"])} (±${Math.round(best.error_kg * 1000)}g)</div>`
+        : "";
+    const resLine =
+      isWeight && best.clinical_residual_kg != null
+        ? `<div>vs clinical curve: ${best.clinical_residual_kg >= 0 ? "+" : ""}${Math.round(best.clinical_residual_kg * 1000)}g</div>`
+        : "";
+    return `<strong>${best.date} (Week ${best.age_weeks})</strong>
+      <div>${best.value} ${unit} · WHO p${best.percentile}</div>
+      ${errLine}${resLine}
+      ${best.notes ? `<div style="opacity:.8">${escapeHtml(best.notes)}</div>` : ""}`;
+  });
+}
+
+export function renderWeightVelocityChart(
+  canvasId: string,
+  intervals: WeightGainInterval[]
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!intervals.length) return;
+
+  const pad = { left: 48, right: 16, top: 20, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const lows = intervals.map((iv) => iv.g_per_day - iv.error_g_per_day);
+  const highs = intervals.map((iv) => iv.g_per_day + iv.error_g_per_day);
+  const minG = Math.min(0, ...lows) * 1.15;
+  const maxG = Math.max(40, ...highs) * 1.12;
+  const yOf = (g: number) => pad.top + plotH - ((g - minG) / (maxG - minG)) * plotH;
+  const zeroY = yOf(0);
+
+  // Typical 0–3m target band (20–30 g/day)
+  const y30 = yOf(30);
+  const y20 = yOf(20);
+  ctx.fillStyle = "rgba(15, 118, 110, 0.09)";
+  ctx.fillRect(pad.left, y30, plotW, Math.max(2, y20 - y30));
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  [minG, 0, 20, 30, maxG].forEach((v) => {
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${Math.round(v)}g`, pad.left - 6, y + 4);
+  });
+
+  const slotW = plotW / intervals.length;
+  const barW = Math.max(6, Math.min(48, slotW * 0.64));
+  intervals.forEach((iv, idx) => {
+    const x = pad.left + idx * slotW + (slotW - barW) / 2;
+    const cx = x + barW / 2;
+    const y = yOf(iv.g_per_day);
+    const isCalibrated =
+      (iv.from_source === "health_visitor" || iv.from_source === "clinical") &&
+      (iv.to_source === "health_visitor" || iv.to_source === "clinical");
+
+    ctx.fillStyle = iv.g_per_day < 0 ? "#e53935" : isCalibrated ? "#0F766E" : "#94a3b8";
+    ctx.fillRect(x, Math.min(y, zeroY), barW, Math.max(2, Math.abs(zeroY - y)));
+
+    // Uncertainty whisker (±error_g_per_day)
+    const yHi = yOf(iv.g_per_day + iv.error_g_per_day);
+    const yLo = yOf(iv.g_per_day - iv.error_g_per_day);
+    ctx.strokeStyle = cssVar("--text");
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(cx, yHi);
+    ctx.lineTo(cx, yLo);
+    ctx.moveTo(cx - 4, yHi);
+    ctx.lineTo(cx + 4, yHi);
+    ctx.moveTo(cx - 4, yLo);
+    ctx.lineTo(cx + 4, yLo);
+    ctx.stroke();
+
+    if (idx % Math.max(1, Math.ceil(intervals.length / 6)) === 0 || idx === intervals.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.textAlign = "center";
+      ctx.fillText(iv.to_date.slice(5), cx, pad.top + plotH + 17);
+    }
+  });
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(intervals.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const iv = intervals[idx];
+    return `<strong>${iv.from_date} → ${iv.to_date} (${iv.days}d)</strong>
+      <div>${iv.from_kg} kg → ${iv.to_kg} kg (${iv.delta_g >= 0 ? "+" : ""}${iv.delta_g}g)</div>
+      <div>Rate: ${iv.g_per_day} ± ${iv.error_g_per_day} g/day (${iv.g_per_week} g/wk)</div>`;
+  });
+}
+
+export function renderExerciseChart(
+  canvasId: string,
+  items: Array<{ group: string; count: number }>
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!items.length) return;
+
+  const pad = { left: 110, right: 32, top: 14, bottom: 20 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+  const maxC = Math.max(1, ...items.map((x) => x.count));
+  const rowH = plotH / items.length;
+
+  items.forEach((it, idx) => {
+    const y = pad.top + idx * rowH + rowH * 0.2;
+    const bh = Math.max(12, rowH * 0.6);
+    const bw = (it.count / maxC) * plotW;
+
+    ctx.fillStyle = cssVar("--text");
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(it.group, pad.left - 10, y + bh * 0.72);
+
+    ctx.fillStyle = "#C51162";
+    ctx.fillRect(pad.left, y, bw, bh);
+
+    ctx.fillStyle = cssVar("--muted");
+    ctx.textAlign = "left";
+    ctx.fillText(String(it.count), pad.left + bw + 8, y + bh * 0.72);
+  });
+}

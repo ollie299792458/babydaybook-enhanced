@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Baby Daybook Enhanced — Analytics</title>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand-block">
+        <div class="avatar-badge" id="avatarBadge">E</div>
+        <div>
+          <div class="title-row">
+            <h1 id="babyName">Baby Daybook Enhanced</h1>
+            <span class="pill accent-pill" id="ageBadge">TypeScript + sql.js</span>
+          </div>
+          <p class="subtitle" id="metaSubtitle">Loading database…</p>
+        </div>
+      </div>
+
+      <div class="controls-block">
+        <label class="ghost-btn file-btn" for="dbFileInput" title="Load any BabyDaybook_*.db backup locally in your browser">
+          📂 Open .db
+        </label>
+        <input id="dbFileInput" type="file" accept=".db,.sqlite,.sqlite3" hidden />
+
+        <div class="segmented" id="rangeSelector" role="group" aria-label="Date range">
+          <button type="button" class="seg-btn active" data-range="all">All Time</button>
+          <button type="button" class="seg-btn" data-range="30">Last 30d</button>
+          <button type="button" class="seg-btn" data-range="14">Last 14d</button>
+        </div>
+        <button type="button" class="ghost-btn active" id="milestoneToggle" title="Toggle milestone markers">
+          ★ Milestones
+        </button>
+        <button type="button" class="ghost-btn" id="themeToggle" title="Switch light/dark theme">
+          🌙 Dark
+        </button>
+      </div>
+    </header>
+
+    <section class="empty-dropzone" id="emptyDropzone" hidden>
+      <div class="dropzone-inner">
+        <div class="dropzone-icon">🗄️</div>
+        <h2>Drop a Baby Daybook <code>.db</code> Backup Here</h2>
+        <p>
+          Everything runs 100% locally in your browser via WebAssembly SQLite (<code>sql.js</code>) — your family database never leaves your device.
+        </p>
+        <label class="pill accent-pill file-btn-lg" for="dbFileInput">Choose a .db file</label>
+      </div>
+    </section>
+
+    <div id="dashboardContent" hidden>
+      <section class="kpi-grid" id="kpiGrid"></section>
+      <section class="insights-strip" id="insightsStrip"></section>
+
+      <nav class="tab-nav" id="tabNav" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="rhythm" role="tab">24h Rhythm</button>
+        <button type="button" class="tab-btn" data-tab="sleep" role="tab">Sleep</button>
+        <button type="button" class="tab-btn" data-tab="feeding" role="tab">Feeding &amp; Pumping</button>
+        <button type="button" class="tab-btn" data-tab="growth" role="tab">Growth &amp; Milestones</button>
+        <button type="button" class="tab-btn" data-tab="activities" role="tab">Diapers, Activities &amp; Caregivers</button>
+      </nav>
+
+      <main class="tab-panels">
+        <!-- TAB 1: 24H RHYTHM -->
+        <section class="tab-panel active" id="panel-rhythm">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>24-Hour Actogram (Day-by-Day Raster)</h2>
+                <p class="card-desc">Every day from birth to latest backup along 00:00–24:00. Shaded bands mark nighttime (<span id="nightWindowLabel">21:30–08:00</span>).</p>
+              </div>
+              <div class="layer-toggles" id="actogramLayers"></div>
+            </div>
+            <div class="canvas-wrap tall">
+              <canvas id="actogramCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Sleep Circadian Shift (Weeks 1–2 vs Latest 2 Weeks)</h3>
+                  <p class="card-desc">Percentage of each hour spent asleep — watch nighttime consolidation emerge.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="circadianSleepCanvas"></canvas>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Hourly Feeding Frequency (Early vs Recent)</h3>
+                  <p class="card-desc">Average feeds started per hour of the day.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="circadianFeedCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: SLEEP -->
+        <section class="tab-panel" id="panel-sleep">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Daily Sleep: Night vs Daytime + 7-Day Trend</h2>
+                <p class="card-desc">Midnight-crossing sleeps are accurately split across local calendar days.</p>
+              </div>
+              <div class="legend-inline">
+                <span><i class="dot" style="background:#38598B"></i>Night Sleep</span>
+                <span><i class="dot" style="background:#75B753"></i>Daytime Sleep</span>
+                <span><i class="line-swatch" style="background:#D97706"></i>7d Avg Total</span>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="sleepDailyCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Longest Unbroken Sleep Stretch</h3>
+                  <p class="card-desc">Longest single sleep episode ending on each day (hours).</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="sleepLongestCanvas"></canvas>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Weekly Daytime Naps &amp; Wake Windows</h3>
+                  <p class="card-desc">Average daytime naps/day (bars) and average wake window between sleeps (line, min).</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="sleepWeeklyCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: FEEDING & PUMPING -->
+        <section class="tab-panel" id="panel-feeding">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Breastfeeding Left vs Right Balance</h3>
+                  <p class="card-desc">Total duration and session distribution across all feeds.</p>
+                </div>
+              </div>
+              <div id="sideBalanceCard"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Tongue-Tie Release Impact (24 Sep)</h3>
+                  <p class="card-desc">Comparing breastfeeding efficiency before vs after procedure.</p>
+                </div>
+              </div>
+              <div id="tongueTieCard"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Daily Breastfeeding Duration &amp; Session Count</h2>
+                <p class="card-desc">Stacked Left + Right minutes per day with total feed count overlay.</p>
+              </div>
+              <div class="legend-inline">
+                <span><i class="dot" style="background:#D9467A"></i>Left (min)</span>
+                <span><i class="dot" style="background:#F48FB1"></i>Right (min)</span>
+                <span><i class="line-swatch" style="background:#1E242B"></i>Feeds/day</span>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="bfDailyCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Bottle &amp; Pumping Volume (mL/day)</h3>
+                  <p class="card-desc">Expressed breast milk vs formula bottles alongside daily pumped output.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="bottlePumpCanvas"></canvas>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Weekly Time Between Feeds (Hours)</h3>
+                  <p class="card-desc">Median and mean interval between consecutive feeds by week.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="feedIntervalCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: GROWTH & MILESTONES -->
+        <section class="tab-panel" id="panel-growth">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Growth Curve vs WHO Boys Percentiles</h2>
+                <p class="card-desc">Shaded bands show WHO 3rd–97th (outer) and 15th–85th (inner) with dashed 50th median. Error whiskers reflect ±20g (clinical/HV) vs ±150g–250g (home).</p>
+              </div>
+              <div class="controls-block">
+                <div class="segmented" id="weightSourceSelector">
+                  <button type="button" class="seg-btn active" data-source="all">All (Error Bars)</button>
+                  <button type="button" class="seg-btn" data-source="hv">Health Visitor</button>
+                  <button type="button" class="seg-btn" data-source="clinical">All Clinical</button>
+                </div>
+                <div class="segmented" id="growthMetricSelector">
+                  <button type="button" class="seg-btn active" data-metric="weight">Weight (kg)</button>
+                  <button type="button" class="seg-btn" data-metric="length">Length (cm)</button>
+                  <button type="button" class="seg-btn" data-metric="head">Head (cm)</button>
+                </div>
+              </div>
+            </div>
+            <div class="legend-inline" style="margin-bottom:8px" id="growthLegend">
+              <span><i class="diamond-swatch" style="background:#0F766E"></i>Health Visitor (±20g)</span>
+              <span><i class="dot" style="background:#D9467A"></i>Other Clinical (±20g)</span>
+              <span><i class="hollow-dot"></i>Home / Uncertain (±150–250g)</span>
+              <span><i class="line-swatch" style="background:#0F766E"></i>Clinical Trajectory</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="growthWhoCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Health Visitor Weight Gain Assessment</h2>
+                <p class="card-desc">Comparing calibrated Health Visitor weigh-ins (±20g) against higher-margin home weigh-ins (±150g / ±250g).</p>
+              </div>
+            </div>
+            <div id="hvAssessmentPanel"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Weight Gain Velocity (g/day)</h3>
+                  <p class="card-desc">Gain rate with ±error whiskers and 20–30 g/day typical 0–3m target band.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="weightVelocityCanvas"></canvas>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Milestones &amp; Health Log</h3>
+                  <p class="card-desc">Moments, vaccinations, doctor visits, temperatures, and symptoms.</p>
+                </div>
+              </div>
+              <div class="timeline-list" id="timelineList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: DIAPERS, ACTIVITIES & CAREGIVERS -->
+        <section class="tab-panel" id="panel-activities">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Daily Diaper Changes</h3>
+                  <p class="card-desc">Pee-only, Poo-only, and Pee + Poo counts per day.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="diapersCanvas"></canvas>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Walks Outside &amp; Tummy Time (min/day)</h3>
+                  <p class="card-desc">Sling vs Bassinet walks alongside Awake vs Sleep tummy time.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="walksTummyCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Vitamin D Adherence Calendar</h3>
+                  <p class="card-desc" id="vitdSummaryDesc">Daily supplementation streak and adherence.</p>
+                </div>
+              </div>
+              <div id="vitdHeatmap" class="heatmap-grid"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Exercises &amp; Therapy Breakdown</h3>
+                  <p class="card-desc">Tongue-tie exercises, swimming, osteopath, and workouts.</p>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="exerciseCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Caregiver Logging Patterns</h2>
+                <p class="card-desc">Click a caregiver label to rename locally in your browser (saved to localStorage).</p>
+              </div>
+            </div>
+            <div id="caregiverGrid" class="caregiver-grid"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="drag-overlay" id="dragOverlay" hidden>
+    <div class="drag-overlay-box">Drop Baby Daybook <code>.db</code> file to analyze locally</div>
+  </div>
+
+  <div class="chart-tooltip" id="chartTooltip" hidden></div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

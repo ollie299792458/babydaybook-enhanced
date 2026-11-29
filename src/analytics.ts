@@ -1,0 +1,1236 @@
+import type { Database } from "sql.js";
+import {
+  addCalendarDays,
+  diffCalendarDays,
+  getLocalParts,
+  isInDaytimeWindow,
+  localTimeMs,
+  parseDaytimeRange,
+  splitIntervalByLocalDay,
+} from "./time";
+import type {
+  ActionMeta,
+  ActogramDay,
+  ActogramEvent,
+  AnalyticsResult,
+  CaregiverSummary,
+  CircadianHour,
+  DiaperDaily,
+  FeedingDaily,
+  FeedIntervalWeek,
+  GrowthPoint,
+  HomeWeighInResidual,
+  InsightItem,
+  SleepDaily,
+  SleepWeekly,
+  TummyDaily,
+  VitaminDDay,
+  WalkDaily,
+  WeightAssessment,
+  WeightGainInterval,
+  WeightSource,
+} from "./types";
+import {
+  estimateWhoPercentile,
+  WHO_BOYS_HEAD_CM,
+  WHO_BOYS_LENGTH_CM,
+  WHO_BOYS_WEIGHT_KG,
+  whoCurvesSeries,
+} from "./who";
+
+export const ACTION_META: Record<string, ActionMeta> = {
+  sleeping: { label: "Sleep", color: "#5B8E3A" },
+  breastfeeding: { label: "Breastfeeding", color: "#D9467A" },
+  bottle: { label: "Bottle", color: "#1E88E5" },
+  pump: { label: "Pump", color: "#7E57C2" },
+  diaper_change: { label: "Diaper", color: "#26A69A" },
+  walking_outside: { label: "Walk", color: "#458B88" },
+  tummy_time: { label: "Tummy Time", color: "#E6A100" },
+  medicine: { label: "Medicine", color: "#E53935" },
+  bath: { label: "Bath", color: "#2962FF" },
+  doctor_visit: { label: "Doctor Visit", color: "#EC407A" },
+  temperature: { label: "Temperature", color: "#B71C1C" },
+  vaccination: { label: "Vaccination", color: "#9C27B0" },
+  symptom: { label: "Symptom", color: "#FF7043" },
+  playtime: { label: "Playtime", color: "#A1887F" },
+  other: { label: "Other", color: "#78909C" },
+};
+
+export interface DailyActionRow {
+  type: string;
+  start_millis: number;
+  end_millis: number;
+  duration: number;
+  left_duration: number;
+  right_duration: number;
+  side: string;
+  pee: number;
+  poo: number;
+  temperature: number;
+  volume: number;
+  group_uid: string;
+  notes: string;
+  user_uid: string;
+}
+
+function queryObjects<T extends object>(db: Database, sql: string): T[] {
+  const res = db.exec(sql);
+  if (!res.length) return [];
+  const { columns, values } = res[0];
+  return values.map((row) => {
+    const obj: Record<string, unknown> = {};
+    columns.forEach((col, idx) => {
+      obj[col] = row[idx];
+    });
+    return obj as T;
+  });
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+function median(vals: number[]): number {
+  if (!vals.length) return 0;
+  const sorted = [...vals].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function overlapMinutes(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
+  const lo = Math.max(aStart, bStart);
+  const hi = Math.min(aEnd, bEnd);
+  return Math.max(0, (hi - lo) / 60_000);
+}
+
+export const WEIGHT_ERROR_KG: Record<WeightSource, number> = {
+  health_visitor: 0.02,
+  clinical: 0.02,
+  home: 0.15,
+  uncertain: 0.25,
+};
+
+export function classifyWeightSource(notes: string): {
+  source: WeightSource;
+  error_kg: number;
+} {
+  const n = notes.trim();
+  if (/health\s*visitor/i.test(n)) {
+    return { source: "health_visitor", error_kg: WEIGHT_ERROR_KG.health_visitor };
+  }
+  if (/birth|midwife|lactation|gp|doctor|hospital|clinic/i.test(n)) {
+    return { source: "clinical", error_kg: WEIGHT_ERROR_KG.clinical };
+  }
+  if (/semi|approx|rough|est/i.test(n)) {
+    return { source: "uncertain", error_kg: WEIGHT_ERROR_KG.uncertain };
+  }
+  return { source: "home", error_kg: WEIGHT_ERROR_KG.home };
+}
+
+export function computeWeightedSlopeGPerDay(
+  pts: Array<{ age_days: number; value: number; error_kg?: number }>
+): { g_per_day: number; error_g_per_day: number } | null {
+  if (pts.length < 2) return null;
+  let sw = 0;
+  let swt = 0;
+  let swy = 0;
+  for (const p of pts) {
+    const sig = Math.max(0.005, p.error_kg ?? WEIGHT_ERROR_KG.home);
+    const w = 1 / (sig * sig);
+    sw += w;
+    swt += w * p.age_days;
+    swy += w * p.value;
+  }
+  const tBar = swt / sw;
+  const yBar = swy / sw;
+  let stt = 0;
+  let sty = 0;
+  for (const p of pts) {
+    const sig = Math.max(0.005, p.error_kg ?? WEIGHT_ERROR_KG.home);
+    const w = 1 / (sig * sig);
+    const dt = p.age_days - tBar;
+    stt += w * dt * dt;
+    sty += w * dt * (p.value - yBar);
+  }
+  if (stt <= 1e-9) return null;
+  const slopeKgDay = sty / stt;
+  const seKgDay = 1 / Math.sqrt(stt);
+  return {
+    g_per_day: round1(slopeKgDay * 1000),
+    error_g_per_day: round1(seKgDay * 1000),
+  };
+}
+
+function makeGainInterval(a: GrowthPoint, b: GrowthPoint): WeightGainInterval | null {
+  const days = b.age_days - a.age_days;
+  if (days < 0.5) return null;
+  const deltaKg = b.value - a.value;
+  const errKg = Math.hypot(
+    a.error_kg ?? WEIGHT_ERROR_KG.home,
+    b.error_kg ?? WEIGHT_ERROR_KG.home
+  );
+  const gPerDay = (deltaKg * 1000) / days;
+  return {
+    from_date: a.date,
+    to_date: b.date,
+    from_age_days: a.age_days,
+    to_age_days: b.age_days,
+    days: round1(days),
+    from_kg: a.value,
+    to_kg: b.value,
+    delta_g: Math.round(deltaKg * 1000),
+    g_per_day: round1(gPerDay),
+    g_per_week: Math.round(gPerDay * 7),
+    error_g_per_day: round1((errKg * 1000) / days),
+    from_pct: a.percentile,
+    to_pct: b.percentile,
+    from_source: a.source ?? "home",
+    to_source: b.source ?? "home",
+  };
+}
+
+function buildIntervals(pts: GrowthPoint[]): WeightGainInterval[] {
+  const out: WeightGainInterval[] = [];
+  for (let i = 1; i < pts.length; i++) {
+    const iv = makeGainInterval(pts[i - 1], pts[i]);
+    if (iv) out.push(iv);
+  }
+  return out;
+}
+
+function interpolateClinicalKg(clinicalPts: GrowthPoint[], ageDays: number): number | null {
+  if (clinicalPts.length < 2) return null;
+  if (ageDays < clinicalPts[0].age_days || ageDays > clinicalPts[clinicalPts.length - 1].age_days) {
+    return null;
+  }
+  for (let i = 0; i < clinicalPts.length - 1; i++) {
+    const a = clinicalPts[i];
+    const b = clinicalPts[i + 1];
+    if (ageDays >= a.age_days && ageDays <= b.age_days) {
+      const span = b.age_days - a.age_days;
+      if (span <= 0) return a.value;
+      const frac = (ageDays - a.age_days) / span;
+      return a.value + frac * (b.value - a.value);
+    }
+  }
+  return null;
+}
+
+export function computeActionDurationMs(row: Pick<DailyActionRow, "type" | "duration" | "left_duration" | "right_duration" | "start_millis" | "end_millis">): number {
+  if (row.type === "breastfeeding") {
+    const lr = (Number(row.left_duration) || 0) + (Number(row.right_duration) || 0);
+    if (lr > 0) return lr;
+  }
+  if ((Number(row.duration) || 0) > 0) return Number(row.duration);
+  if ((Number(row.end_millis) || 0) > (Number(row.start_millis) || 0)) {
+    return Number(row.end_millis) - Number(row.start_millis);
+  }
+  return 0;
+}
+
+export function computeAnalyticsFromDb(
+  db: Database,
+  dbFileName: string,
+  tzName = "Europe/London"
+): AnalyticsResult {
+  const babyRows = queryObjects<{
+    name: string;
+    gender: string;
+    birthday: number;
+    daytime_range: string;
+  }>(db, "SELECT name, gender, birthday, daytime_range FROM babies LIMIT 1");
+
+  if (!babyRows.length) {
+    throw new Error("No baby record found in database.");
+  }
+
+  const baby = babyRows[0];
+  const babyName = String(baby.name || "Baby");
+  const gender = String(baby.gender || "boy");
+  const birthdayMs = Number(baby.birthday);
+  const birthDate = getLocalParts(birthdayMs, tzName).dateStr;
+  const daytimeRange = String(baby.daytime_range || "08:00-21:30");
+  const dayWin = parseDaytimeRange(daytimeRange);
+
+  const daTypesRows = queryObjects<{
+    uid: string;
+    title: string;
+    color: string;
+  }>(db, "SELECT uid, title, color FROM da_types");
+  const daTypes = new Map<string, ActionMeta>();
+  for (const r of daTypesRows) {
+    const fallback = ACTION_META[r.uid];
+    daTypes.set(r.uid, {
+      label: r.title || fallback?.label || r.uid,
+      color: r.color || fallback?.color || "#78909C",
+    });
+  }
+
+  const groupRows = queryObjects<{ uid: string; title: string }>(
+    db,
+    "SELECT uid, title FROM groups"
+  );
+  const groups = new Map<string, string>();
+  for (const g of groupRows) {
+    groups.set(g.uid, String(g.title || "").trim());
+  }
+
+  const actions = queryObjects<DailyActionRow>(
+    db,
+    `SELECT type, start_millis, end_millis, duration, left_duration, right_duration,
+            side, pee, poo, temperature, volume, group_uid, notes, user_uid
+     FROM daily_actions
+     ORDER BY start_millis ASC`
+  );
+  if (!actions.length) {
+    throw new Error("daily_actions table is empty.");
+  }
+
+  const growthRows = queryObjects<{
+    date_millis: number;
+    weight: number;
+    height: number;
+    head_size: number;
+    notes: string;
+  }>(db, "SELECT date_millis, weight, height, head_size, notes FROM growth ORDER BY date_millis ASC");
+
+  const momentRows = queryObjects<{ date_millis: number; description: string }>(
+    db,
+    "SELECT date_millis, description FROM moments ORDER BY date_millis ASC"
+  );
+
+  let firstDate = birthDate;
+  let lastDate = birthDate;
+  for (const a of actions) {
+    if (Number(a.start_millis) > 0) {
+      const ds = getLocalParts(Number(a.start_millis), tzName).dateStr;
+      if (ds < firstDate) firstDate = ds;
+      if (ds > lastDate) lastDate = ds;
+    }
+  }
+
+  const numDays = diffCalendarDays(firstDate, lastDate) + 1;
+  const dateStrs: string[] = [];
+  for (let i = 0; i < numDays; i++) {
+    dateStrs.push(addCalendarDays(firstDate, i));
+  }
+
+  const resolveTypeLabel = (uid: string): string => {
+    if (ACTION_META[uid]) return ACTION_META[uid].label;
+    const custom = daTypes.get(uid);
+    if (custom) return custom.label;
+    return uid.replaceAll("_", " ");
+  };
+
+  // Per-day accumulators
+  const sleepDayMin = new Map<string, number>();
+  const sleepNightMin = new Map<string, number>();
+  const sleepTotalMin = new Map<string, number>();
+  const sleepNapCount = new Map<string, number>();
+  const sleepNapDurs = new Map<string, number[]>();
+  const sleepLongestByDate = new Map<string, number>();
+  const sleepIntervals: Array<[number, number]> = [];
+
+  const bfCount = new Map<string, number>();
+  const bfLeftMin = new Map<string, number>();
+  const bfRightMin = new Map<string, number>();
+  const bfTotalMin = new Map<string, number>();
+  const bfSessions: Array<{ date: string; dur_min: number; side: string }> = [];
+
+  const bottleCount = new Map<string, number>();
+  const bottleBmMl = new Map<string, number>();
+  const bottleFormulaMl = new Map<string, number>();
+  const bottleOtherMl = new Map<string, number>();
+
+  const pumpCount = new Map<string, number>();
+  const pumpMl = new Map<string, number>();
+
+  const feedTimestamps: number[] = [];
+
+  const diaperPeeOnly = new Map<string, number>();
+  const diaperPooOnly = new Map<string, number>();
+  const diaperBoth = new Map<string, number>();
+
+  const walkSlingMin = new Map<string, number>();
+  const walkBassinetMin = new Map<string, number>();
+  const walkOtherMin = new Map<string, number>();
+
+  const tummyAwakeMin = new Map<string, number>();
+  const tummySleepMin = new Map<string, number>();
+  const tummyOtherMin = new Map<string, number>();
+
+  const vitdCount = new Map<string, number>();
+  const paracetamolEvents: Array<{ date: string; time: string; notes: string }> = [];
+
+  const exerciseByGroup = new Map<string, number>();
+  const exerciseWeekly = new Map<number, Map<string, number>>();
+  const actogramEvents = new Map<string, ActogramEvent[]>();
+
+  const earlyCutoff = addCalendarDays(firstDate, 13);
+  const recentCutoff = addCalendarDays(lastDate, -13);
+  const circadianDays = {
+    all: numDays,
+    early: Math.min(14, numDays),
+    recent: Math.min(14, numDays),
+  };
+  const circadianSleep = {
+    all: new Array<number>(24).fill(0),
+    early: new Array<number>(24).fill(0),
+    recent: new Array<number>(24).fill(0),
+  };
+  const circadianFeed = {
+    all: new Array<number>(24).fill(0),
+    early: new Array<number>(24).fill(0),
+    recent: new Array<number>(24).fill(0),
+  };
+
+  const incMap = (m: Map<string, number>, k: string, v: number): void => {
+    m.set(k, (m.get(k) || 0) + v);
+  };
+
+  const addActogramEvent = (d: string, ev: ActogramEvent): void => {
+    const arr = actogramEvents.get(d);
+    if (arr) arr.push(ev);
+    else actogramEvents.set(d, [ev]);
+  };
+
+  const addCircadianSleep = (segStartMs: number, segEndMs: number, segDate: string): void => {
+    let curMs = segStartMs;
+    while (curMs < segEndMs) {
+      const hr = getLocalParts(curMs, tzName).hour;
+      const nextHrMs = (Math.floor(curMs / 3_600_000) + 1) * 3_600_000;
+      const chunkEndMs = Math.min(segEndMs, nextHrMs);
+      const mins = (chunkEndMs - curMs) / 60_000;
+      circadianSleep.all[hr] += mins;
+      if (segDate <= earlyCutoff) circadianSleep.early[hr] += mins;
+      if (segDate >= recentCutoff) circadianSleep.recent[hr] += mins;
+      curMs = chunkEndMs;
+    }
+  };
+
+  const caregiverTotals = new Map<string, number>();
+  const caregiverByType = new Map<string, Map<string, number>>();
+  const caregiverDayNight = new Map<string, { day: number; night: number }>();
+  const caregiverHourly = new Map<string, number[]>();
+
+  const vaccinations: AnalyticsResult["milestones_and_health"]["vaccinations"] = [];
+  const doctorVisits: AnalyticsResult["milestones_and_health"]["doctor_visits"] = [];
+  const temperatures: AnalyticsResult["milestones_and_health"]["temperatures"] = [];
+  const symptoms: AnalyticsResult["milestones_and_health"]["symptoms"] = [];
+
+  let longestSleepEver = { dur_min: 0, date: "", start_iso: "", end_iso: "" };
+
+  for (const a of actions) {
+    const atype = String(a.type);
+    const startMs = Number(a.start_millis);
+    const endMs = Number(a.end_millis) || 0;
+    const lp = getLocalParts(startMs, tzName);
+    const dStr = lp.dateStr;
+    const weekIdx = Math.max(0, Math.floor(diffCalendarDays(firstDate, dStr) / 7));
+    const grpTitle = groups.get(String(a.group_uid || "")) || "";
+    const notes = String(a.notes || "").trim();
+    const uid = String(a.user_uid || "unknown");
+
+    // Caregiver stats
+    caregiverTotals.set(uid, (caregiverTotals.get(uid) || 0) + 1);
+    const typeLabel = resolveTypeLabel(atype);
+    let cgTypeMap = caregiverByType.get(uid);
+    if (!cgTypeMap) {
+      cgTypeMap = new Map<string, number>();
+      caregiverByType.set(uid, cgTypeMap);
+    }
+    cgTypeMap.set(typeLabel, (cgTypeMap.get(typeLabel) || 0) + 1);
+
+    let cgHourly = caregiverHourly.get(uid);
+    if (!cgHourly) {
+      cgHourly = new Array<number>(24).fill(0);
+      caregiverHourly.set(uid, cgHourly);
+    }
+    cgHourly[lp.hour] += 1;
+
+    let cgDn = caregiverDayNight.get(uid);
+    if (!cgDn) {
+      cgDn = { day: 0, night: 0 };
+      caregiverDayNight.set(uid, cgDn);
+    }
+    if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) cgDn.day += 1;
+    else cgDn.night += 1;
+
+    const durMs = computeActionDurationMs(a);
+    const durMin = durMs / 60_000;
+
+    if (atype === "sleeping") {
+      const effEndMs = endMs > startMs ? endMs : startMs + durMs;
+      if (effEndMs > startMs) {
+        sleepIntervals.push([startMs, effEndMs]);
+        const stretchMin = (effEndMs - startMs) / 60_000;
+        const endLp = getLocalParts(effEndMs, tzName);
+        const wakeDate = endLp.dateStr;
+
+        if (stretchMin > (sleepLongestByDate.get(wakeDate) || 0)) {
+          sleepLongestByDate.set(wakeDate, stretchMin);
+        }
+        if (stretchMin > longestSleepEver.dur_min) {
+          longestSleepEver = {
+            dur_min: round1(stretchMin),
+            date: wakeDate,
+            start_iso: `${lp.dateStr} ${lp.timeStr}`,
+            end_iso: `${endLp.dateStr} ${endLp.timeStr}`,
+          };
+        }
+
+        if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) {
+          incMap(sleepNapCount, dStr, 1);
+          const list = sleepNapDurs.get(dStr);
+          if (list) list.push(stretchMin);
+          else sleepNapDurs.set(dStr, [stretchMin]);
+        }
+
+        for (const seg of splitIntervalByLocalDay(startMs, effEndMs, tzName)) {
+          const [sy, sm, sd] = seg.date.split("-").map(Number);
+          const dayWinStart = localTimeMs(sy, sm, sd, dayWin.startH, dayWin.startM, tzName);
+          const dayWinEnd = localTimeMs(sy, sm, sd, dayWin.endH, dayWin.endM, tzName);
+          const dMin = overlapMinutes(seg.start_ms, seg.end_ms, dayWinStart, dayWinEnd);
+          const nMin = Math.max(0, seg.dur_min - dMin);
+
+          incMap(sleepDayMin, seg.date, dMin);
+          incMap(sleepNightMin, seg.date, nMin);
+          incMap(sleepTotalMin, seg.date, seg.dur_min);
+          addCircadianSleep(seg.start_ms, seg.end_ms, seg.date);
+          addActogramEvent(seg.date, {
+            type: "sleeping",
+            start_h: seg.start_h,
+            end_h: seg.end_h,
+            dur_min: round1(seg.dur_min),
+            group: grpTitle,
+            notes,
+          });
+        }
+      }
+    } else if (atype === "breastfeeding") {
+      const lMin = (Number(a.left_duration) || 0) / 60_000;
+      const rMin = (Number(a.right_duration) || 0) / 60_000;
+      const totMin = lMin + rMin > 0 ? lMin + rMin : durMin;
+
+      incMap(bfCount, dStr, 1);
+      incMap(bfLeftMin, dStr, lMin);
+      incMap(bfRightMin, dStr, rMin);
+      incMap(bfTotalMin, dStr, totMin);
+      feedTimestamps.push(startMs);
+      bfSessions.push({ date: dStr, dur_min: totMin, side: String(a.side || "") });
+
+      circadianFeed.all[lp.hour] += 1;
+      if (dStr <= earlyCutoff) circadianFeed.early[lp.hour] += 1;
+      if (dStr >= recentCutoff) circadianFeed.recent[lp.hour] += 1;
+
+      const effEndMs = endMs > startMs ? endMs : startMs + Math.max(Math.round(totMin * 60_000), 60_000);
+      for (const seg of splitIntervalByLocalDay(startMs, effEndMs, tzName)) {
+        addActogramEvent(seg.date, {
+          type: "breastfeeding",
+          start_h: seg.start_h,
+          end_h: seg.end_h,
+          dur_min: round1(totMin),
+          group: String(a.side || ""),
+          notes,
+        });
+      }
+    } else if (atype === "bottle") {
+      const vol = Number(a.volume) || 0;
+      incMap(bottleCount, dStr, 1);
+      if (grpTitle === "Breast milk") incMap(bottleBmMl, dStr, vol);
+      else if (grpTitle === "Formula") incMap(bottleFormulaMl, dStr, vol);
+      else incMap(bottleOtherMl, dStr, vol);
+
+      feedTimestamps.push(startMs);
+      circadianFeed.all[lp.hour] += 1;
+      if (dStr <= earlyCutoff) circadianFeed.early[lp.hour] += 1;
+      if (dStr >= recentCutoff) circadianFeed.recent[lp.hour] += 1;
+
+      const startH = round4(lp.hour + lp.minute / 60 + lp.second / 3600);
+      addActogramEvent(dStr, {
+        type: "bottle",
+        start_h: startH,
+        end_h: Math.min(24, round4(startH + 0.18)),
+        dur_min: 0,
+        volume: round1(vol),
+        group: grpTitle,
+        notes,
+      });
+    } else if (atype === "pump") {
+      incMap(pumpCount, dStr, 1);
+      incMap(pumpMl, dStr, Number(a.volume) || 0);
+    } else if (atype === "diaper_change") {
+      const pee = Number(a.pee) || 0;
+      const poo = Number(a.poo) || 0;
+      let dLabel = "Dry";
+      if (pee && poo) {
+        incMap(diaperBoth, dStr, 1);
+        dLabel = "Pee + Poo";
+      } else if (pee) {
+        incMap(diaperPeeOnly, dStr, 1);
+        dLabel = "Pee";
+      } else if (poo) {
+        incMap(diaperPooOnly, dStr, 1);
+        dLabel = "Poo";
+      }
+      const startH = round4(lp.hour + lp.minute / 60);
+      addActogramEvent(dStr, {
+        type: "diaper_change",
+        start_h: startH,
+        end_h: Math.min(24, round4(startH + 0.12)),
+        dur_min: 0,
+        group: dLabel,
+        notes,
+      });
+    } else if (atype === "walking_outside") {
+      if (grpTitle === "Sling") incMap(walkSlingMin, dStr, durMin);
+      else if (grpTitle === "Bassinet") incMap(walkBassinetMin, dStr, durMin);
+      else incMap(walkOtherMin, dStr, durMin);
+
+      const effEndMs = endMs > startMs ? endMs : startMs + durMs;
+      for (const seg of splitIntervalByLocalDay(startMs, effEndMs, tzName)) {
+        addActogramEvent(seg.date, {
+          type: "walking_outside",
+          start_h: seg.start_h,
+          end_h: seg.end_h,
+          dur_min: round1(seg.dur_min),
+          group: grpTitle,
+          notes,
+        });
+      }
+    } else if (atype === "tummy_time") {
+      if (grpTitle === "Awake") incMap(tummyAwakeMin, dStr, durMin);
+      else if (grpTitle === "Sleep") incMap(tummySleepMin, dStr, durMin);
+      else incMap(tummyOtherMin, dStr, durMin);
+
+      const effEndMs = endMs > startMs ? endMs : startMs + durMs;
+      for (const seg of splitIntervalByLocalDay(startMs, effEndMs, tzName)) {
+        addActogramEvent(seg.date, {
+          type: "tummy_time",
+          start_h: seg.start_h,
+          end_h: seg.end_h,
+          dur_min: round1(seg.dur_min),
+          group: grpTitle,
+          notes,
+        });
+      }
+    } else if (atype === "medicine") {
+      if (grpTitle === "Vitamin D") incMap(vitdCount, dStr, 1);
+      else if (grpTitle === "Paracetamol") {
+        paracetamolEvents.push({ date: dStr, time: lp.timeStr, notes });
+      }
+      const startH = round4(lp.hour + lp.minute / 60);
+      addActogramEvent(dStr, {
+        type: "medicine",
+        start_h: startH,
+        end_h: Math.min(24, round4(startH + 0.12)),
+        dur_min: 0,
+        group: grpTitle,
+        notes,
+      });
+    } else if (atype === "bath") {
+      const startH = round4(lp.hour + lp.minute / 60);
+      addActogramEvent(dStr, {
+        type: "bath",
+        start_h: startH,
+        end_h: Math.min(24, round4(startH + 0.2)),
+        dur_min: 0,
+        group: grpTitle || "Bath",
+        notes,
+      });
+    } else if (atype === "Ji5S16cBDPTXBVX6zMJAGETX6ZfSXPLn") {
+      const gname = grpTitle || "Exercise";
+      exerciseByGroup.set(gname, (exerciseByGroup.get(gname) || 0) + 1);
+      let wkMap = exerciseWeekly.get(weekIdx);
+      if (!wkMap) {
+        wkMap = new Map<string, number>();
+        exerciseWeekly.set(weekIdx, wkMap);
+      }
+      wkMap.set(gname, (wkMap.get(gname) || 0) + 1);
+    } else if (atype === "vaccination") {
+      vaccinations.push({ date: dStr, time: lp.timeStr, title: grpTitle || "Vaccination", notes });
+    } else if (atype === "doctor_visit") {
+      doctorVisits.push({ date: dStr, time: lp.timeStr, category: grpTitle || "Visit", notes });
+    } else if (atype === "temperature") {
+      temperatures.push({
+        date: dStr,
+        time: lp.timeStr,
+        temp_c: round1(Number(a.temperature) || 0),
+        notes,
+      });
+    } else if (atype === "symptom") {
+      symptoms.push({ date: dStr, time: lp.timeStr, symptom: grpTitle || "Symptom", notes });
+    }
+  }
+
+  // Daily sleep + 7-day rolling avg
+  const sleepDaily: SleepDaily[] = dateStrs.map((dStr, idx) => {
+    const tot = sleepTotalMin.get(dStr) || 0;
+    let winSum = 0;
+    let winCnt = 0;
+    for (let j = Math.max(0, idx - 6); j <= idx; j++) {
+      winSum += sleepTotalMin.get(dateStrs[j]) || 0;
+      winCnt += 1;
+    }
+    const naps = sleepNapDurs.get(dStr) || [];
+    const avgNap = naps.length ? naps.reduce((s, x) => s + x, 0) / naps.length : 0;
+    return {
+      date: dStr,
+      day_num: idx + 1,
+      total_min: round1(tot),
+      day_min: round1(sleepDayMin.get(dStr) || 0),
+      night_min: round1(sleepNightMin.get(dStr) || 0),
+      rolling7_total_min: round1(winSum / winCnt),
+      nap_count: sleepNapCount.get(dStr) || 0,
+      avg_nap_min: round1(avgNap),
+      longest_stretch_min: round1(sleepLongestByDate.get(dStr) || 0),
+    };
+  });
+
+  // Wake windows & weekly sleep
+  sleepIntervals.sort((a, b) => a[0] - b[0]);
+  const wakeWindowsByWeek = new Map<number, number[]>();
+  for (let i = 0; i < sleepIntervals.length - 1; i++) {
+    const wakeStart = sleepIntervals[i][1];
+    const wakeEnd = sleepIntervals[i + 1][0];
+    const gapMin = (wakeEnd - wakeStart) / 60_000;
+    const wLp = getLocalParts(wakeStart, tzName);
+    if (gapMin >= 10 && gapMin <= 480 && isInDaytimeWindow(wLp.hour, wLp.minute, dayWin)) {
+      const wIdx = Math.max(0, Math.floor(diffCalendarDays(firstDate, wLp.dateStr) / 7));
+      const arr = wakeWindowsByWeek.get(wIdx);
+      if (arr) arr.push(gapMin);
+      else wakeWindowsByWeek.set(wIdx, [gapMin]);
+    }
+  }
+
+  const numWeeks = Math.ceil(numDays / 7);
+  const sleepWeekly: SleepWeekly[] = [];
+  for (let w = 0; w < numWeeks; w++) {
+    const chunk = sleepDaily.slice(w * 7, (w + 1) * 7);
+    const avgTot = chunk.reduce((s, r) => s + r.total_min, 0) / chunk.length;
+    const avgNight = chunk.reduce((s, r) => s + r.night_min, 0) / chunk.length;
+    const avgDay = chunk.reduce((s, r) => s + r.day_min, 0) / chunk.length;
+    const avgLongest = chunk.reduce((s, r) => s + r.longest_stretch_min, 0) / chunk.length;
+    const maxLongest = Math.max(...chunk.map((r) => r.longest_stretch_min));
+    const avgNaps = chunk.reduce((s, r) => s + r.nap_count, 0) / chunk.length;
+    const ww = wakeWindowsByWeek.get(w) || [];
+
+    sleepWeekly.push({
+      week: w + 1,
+      label: `W${w + 1}`,
+      start_date: chunk[0].date,
+      end_date: chunk[chunk.length - 1].date,
+      avg_total_h: round2(avgTot / 60),
+      avg_night_h: round2(avgNight / 60),
+      avg_day_h: round2(avgDay / 60),
+      night_pct: avgTot > 0 ? round1((avgNight / avgTot) * 100) : 0,
+      avg_longest_h: round2(avgLongest / 60),
+      max_longest_h: round2(maxLongest / 60),
+      avg_naps: round1(avgNaps),
+      avg_wake_window_min: ww.length ? round1(ww.reduce((s, x) => s + x, 0) / ww.length) : 0,
+    });
+  }
+
+  // Daily feeding
+  const feedingDaily: FeedingDaily[] = dateStrs.map((dStr, idx) => ({
+    date: dStr,
+    day_num: idx + 1,
+    bf_count: bfCount.get(dStr) || 0,
+    bf_total_min: round1(bfTotalMin.get(dStr) || 0),
+    bf_left_min: round1(bfLeftMin.get(dStr) || 0),
+    bf_right_min: round1(bfRightMin.get(dStr) || 0),
+    bottle_count: bottleCount.get(dStr) || 0,
+    bottle_bm_ml: round1(bottleBmMl.get(dStr) || 0),
+    bottle_formula_ml: round1(bottleFormulaMl.get(dStr) || 0),
+    bottle_other_ml: round1(bottleOtherMl.get(dStr) || 0),
+    pump_count: pumpCount.get(dStr) || 0,
+    pump_ml: round1(pumpMl.get(dStr) || 0),
+  }));
+
+  feedTimestamps.sort((a, b) => a - b);
+  const feedGapsByWeek = new Map<number, number[]>();
+  for (let i = 0; i < feedTimestamps.length - 1; i++) {
+    const gapH = (feedTimestamps[i + 1] - feedTimestamps[i]) / 3_600_000;
+    if (gapH >= 0.25 && gapH <= 12) {
+      const fDate = getLocalParts(feedTimestamps[i], tzName).dateStr;
+      const wIdx = Math.max(0, Math.floor(diffCalendarDays(firstDate, fDate) / 7));
+      const arr = feedGapsByWeek.get(wIdx);
+      if (arr) arr.push(gapH);
+      else feedGapsByWeek.set(wIdx, [gapH]);
+    }
+  }
+
+  const intervalsByWeek: FeedIntervalWeek[] = [];
+  for (let w = 0; w < numWeeks; w++) {
+    const gaps = feedGapsByWeek.get(w) || [];
+    intervalsByWeek.push({
+      week: w + 1,
+      label: `W${w + 1}`,
+      median_h: gaps.length ? round2(median(gaps)) : 0,
+      avg_h: gaps.length ? round2(gaps.reduce((s, x) => s + x, 0) / gaps.length) : 0,
+      count: gaps.length,
+    });
+  }
+
+  // Tongue-tie release comparison (2026-09-24)
+  const ttDate = "2026-09-24";
+  const beforeBf = bfSessions.filter((s) => s.date < ttDate);
+  const afterBf = bfSessions.filter((s) => s.date > ttDate);
+  const daysBefore = Math.max(1, new Set(beforeBf.map((s) => s.date)).size);
+  const daysAfter = Math.max(1, new Set(afterBf.map((s) => s.date)).size);
+  const beforeSum = beforeBf.reduce((s, x) => s + x.dur_min, 0);
+  const afterSum = afterBf.reduce((s, x) => s + x.dur_min, 0);
+
+  const tongueTieComparison = {
+    procedure_date: ttDate,
+    before: {
+      days: daysBefore,
+      sessions: beforeBf.length,
+      sessions_per_day: round1(beforeBf.length / daysBefore),
+      avg_session_min: round1(beforeSum / Math.max(1, beforeBf.length)),
+      daily_min: round1(beforeSum / daysBefore),
+    },
+    after: {
+      days: daysAfter,
+      sessions: afterBf.length,
+      sessions_per_day: round1(afterBf.length / daysAfter),
+      avg_session_min: round1(afterSum / Math.max(1, afterBf.length)),
+      daily_min: round1(afterSum / daysAfter),
+    },
+  };
+
+  let totalLeftMin = 0;
+  let totalRightMin = 0;
+  for (const v of bfLeftMin.values()) totalLeftMin += v;
+  for (const v of bfRightMin.values()) totalRightMin += v;
+
+  const sideBalance = {
+    left_min: round1(totalLeftMin),
+    right_min: round1(totalRightMin),
+    left_sessions: bfSessions.filter((s) => s.side === "left").length,
+    right_sessions: bfSessions.filter((s) => s.side === "right").length,
+  };
+
+  // Growth
+  const weightPts: GrowthPoint[] = [];
+  const lengthPts: GrowthPoint[] = [];
+  const headPts: GrowthPoint[] = [];
+  let prevWeight: GrowthPoint | null = null;
+
+  for (const g of growthRows) {
+    const gMs = Number(g.date_millis);
+    const ageDays = Math.max(0, (gMs - birthdayMs) / 86_400_000);
+    const ageWeeks = ageDays / 7;
+    const gDate = getLocalParts(gMs, tzName).dateStr;
+    const gNotes = String(g.notes || "").trim();
+
+    const wVal = Number(g.weight) || 0;
+    if (wVal > 0) {
+      const wKg = round3(wVal);
+      const { source, error_kg } = classifyWeightSource(gNotes);
+      let gainGDay: number | null = null;
+      if (prevWeight) {
+        const dtDays = ageDays - prevWeight.age_days;
+        if (dtDays >= 0.5) {
+          gainGDay = round1(((wKg - prevWeight.value) * 1000) / dtDays);
+        }
+      }
+      const pt: GrowthPoint = {
+        date: gDate,
+        age_days: round1(ageDays),
+        age_weeks: round2(ageWeeks),
+        value: wKg,
+        percentile: estimateWhoPercentile(wKg, ageWeeks, WHO_BOYS_WEIGHT_KG),
+        gain_g_day: gainGDay,
+        source,
+        error_kg,
+        clinical_residual_kg: null,
+        notes: gNotes,
+      };
+      weightPts.push(pt);
+      prevWeight = pt;
+    }
+
+    const hVal = Number(g.height) || 0;
+    if (hVal > 0) {
+      const hCm = round1(hVal);
+      lengthPts.push({
+        date: gDate,
+        age_days: round1(ageDays),
+        age_weeks: round2(ageWeeks),
+        value: hCm,
+        percentile: estimateWhoPercentile(hCm, ageWeeks, WHO_BOYS_LENGTH_CM),
+        notes: gNotes,
+      });
+    }
+
+    const hcVal = Number(g.head_size) || 0;
+    if (hcVal > 0) {
+      const hcCm = round1(hcVal);
+      headPts.push({
+        date: gDate,
+        age_days: round1(ageDays),
+        age_weeks: round2(ageWeeks),
+        value: hcCm,
+        percentile: estimateWhoPercentile(hcCm, ageWeeks, WHO_BOYS_HEAD_CM),
+        notes: gNotes,
+      });
+    }
+  }
+
+  const maxAgeWeeks = diffCalendarDays(birthDate, lastDate) / 7;
+
+  const moments = momentRows.map((m) => ({
+    date: getLocalParts(Number(m.date_millis), tzName).dateStr,
+    description: String(m.description || "").trim(),
+  }));
+
+  // Diapers, walks, tummy time, Vitamin D
+  const diapersDaily: DiaperDaily[] = [];
+  const walksDaily: WalkDaily[] = [];
+  const tummyDaily: TummyDaily[] = [];
+  const vitdCalendar: VitaminDDay[] = [];
+
+  for (const dStr of dateStrs) {
+    const pOnly = diaperPeeOnly.get(dStr) || 0;
+    const poOnly = diaperPooOnly.get(dStr) || 0;
+    const both = diaperBoth.get(dStr) || 0;
+    diapersDaily.push({
+      date: dStr,
+      pee_only: pOnly,
+      poo_only: poOnly,
+      both,
+      total: pOnly + poOnly + both,
+      wet_total: pOnly + both,
+      dirty_total: poOnly + both,
+    });
+
+    walksDaily.push({
+      date: dStr,
+      sling_min: round1(walkSlingMin.get(dStr) || 0),
+      bassinet_min: round1(walkBassinetMin.get(dStr) || 0),
+      other_min: round1(walkOtherMin.get(dStr) || 0),
+    });
+
+    tummyDaily.push({
+      date: dStr,
+      awake_min: round1(tummyAwakeMin.get(dStr) || 0),
+      sleep_min: round1(tummySleepMin.get(dStr) || 0),
+      other_min: round1(tummyOtherMin.get(dStr) || 0),
+    });
+
+    const vd = vitdCount.get(dStr) || 0;
+    vitdCalendar.push({
+      date: dStr,
+      count: vd,
+      taken: vd > 0,
+    });
+  }
+
+  const vitdDays = vitdCalendar.filter((v) => v.taken).length;
+  let vitdStreak = 0;
+  for (let i = vitdCalendar.length - 1; i >= 0; i--) {
+    const v = vitdCalendar[i];
+    if (v.taken) vitdStreak += 1;
+    else if (v.date === lastDate) continue;
+    else break;
+  }
+
+  // Caregivers
+  const caregivers: CaregiverSummary[] = [...caregiverTotals.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([uid, total], idx) => {
+      const topTypes = [...(caregiverByType.get(uid)?.entries() || [])]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8)
+        .map(([label, count]) => ({ label, count }));
+      const dn = caregiverDayNight.get(uid) || { day: 0, night: 0 };
+      return {
+        id: uid,
+        default_name: `Caregiver ${String.fromCharCode(65 + idx)}`,
+        total,
+        share_pct: round1((total / actions.length) * 100),
+        day_count: dn.day,
+        night_count: dn.night,
+        top_types: topTypes,
+        hourly: caregiverHourly.get(uid) || new Array<number>(24).fill(0),
+      };
+    });
+
+  // Actogram
+  const milestonesByDate = new Map<string, string[]>();
+  for (const m of moments) {
+    const arr = milestonesByDate.get(m.date);
+    if (arr) arr.push(m.description);
+    else milestonesByDate.set(m.date, [m.description]);
+  }
+  for (const v of vaccinations) {
+    const arr = milestonesByDate.get(v.date);
+    if (arr) arr.push(`Vaccine: ${v.title}`);
+    else milestonesByDate.set(v.date, [`Vaccine: ${v.title}`]);
+  }
+
+  const actogram: ActogramDay[] = dateStrs.map((dStr, idx) => ({
+    date: dStr,
+    day_num: idx + 1,
+    week_num: Math.floor(idx / 7) + 1,
+    events: [...(actogramEvents.get(dStr) || [])].sort((a, b) => a.start_h - b.start_h),
+    milestones: milestonesByDate.get(dStr) || [],
+  }));
+
+  const buildCircadian = (key: "all" | "early" | "recent"): CircadianHour[] => {
+    const dCnt = Math.max(1, circadianDays[key]);
+    const out: CircadianHour[] = [];
+    for (let h = 0; h < 24; h++) {
+      out.push({
+        hour: h,
+        sleep_pct: round1((circadianSleep[key][h] / (dCnt * 60)) * 100),
+        feed_per_day: round2(circadianFeed[key][h] / dCnt),
+      });
+    }
+    return out;
+  };
+
+  // Rolling 7d KPIs (exclude latest potentially partial day if > 7 days)
+  const fullSleep = sleepDaily.length > 7 ? sleepDaily.slice(0, -1) : sleepDaily;
+  const fullFeed = feedingDaily.length > 7 ? feedingDaily.slice(0, -1) : feedingDaily;
+  const fullDiaper = diapersDaily.length > 7 ? diapersDaily.slice(0, -1) : diapersDaily;
+  const last7Sleep = fullSleep.slice(-7);
+  const last7Feed = fullFeed.slice(-7);
+  const last7Diaper = fullDiaper.slice(-7);
+
+  const avg7SleepH = round2(last7Sleep.reduce((s, r) => s + r.total_min, 0) / last7Sleep.length / 60);
+  const avg7LongestH = round2(last7Sleep.reduce((s, r) => s + r.longest_stretch_min, 0) / last7Sleep.length / 60);
+  const avg7FeedsDay = round1(last7Feed.reduce((s, r) => s + r.bf_count + r.bottle_count, 0) / last7Feed.length);
+  const avg7DiapersDay = round1(last7Diaper.reduce((s, r) => s + r.total, 0) / last7Diaper.length);
+
+  const hvPts = weightPts.filter((p) => p.source === "health_visitor");
+  const clinicalPts = weightPts.filter((p) => p.source === "health_visitor" || p.source === "clinical");
+  const hvIntervals = buildIntervals(hvPts);
+  const clinicalIntervals = buildIntervals(clinicalPts);
+  const allIntervals = buildIntervals(weightPts);
+
+  const latestHvGain = hvIntervals.length ? hvIntervals[hvIntervals.length - 1] : null;
+  const overallHvGain = hvPts.length >= 2 ? makeGainInterval(hvPts[0], hvPts[hvPts.length - 1]) : null;
+
+  const homeResiduals: HomeWeighInResidual[] = [];
+  for (const pt of weightPts) {
+    if (pt.source === "home" || pt.source === "uncertain") {
+      const interpKg = interpolateClinicalKg(clinicalPts, pt.age_days);
+      if (interpKg !== null) {
+        const resKg = pt.value - interpKg;
+        const errKg = pt.error_kg ?? WEIGHT_ERROR_KG.home;
+        pt.clinical_residual_kg = round3(resKg);
+        homeResiduals.push({
+          date: pt.date,
+          age_weeks: pt.age_weeks,
+          measured_kg: pt.value,
+          clinical_interp_kg: round3(interpKg),
+          residual_g: Math.round(resKg * 1000),
+          error_kg: errKg,
+          within_margin: Math.abs(resKg) <= errKg,
+          notes: pt.notes,
+        });
+      }
+    }
+  }
+
+  const slopeStartAge = hvPts.length ? hvPts[0].age_days : 0;
+  const slopePts = weightPts.filter((p) => p.age_days >= slopeStartAge);
+  const weightedSlope = computeWeightedSlopeGPerDay(slopePts);
+
+  const weightAssessment: WeightAssessment = {
+    hv_intervals: hvIntervals,
+    clinical_intervals: clinicalIntervals,
+    all_intervals: allIntervals,
+    latest_hv_gain: latestHvGain,
+    overall_hv_gain: overallHvGain,
+    weighted_recent_g_day: weightedSlope ? weightedSlope.g_per_day : null,
+    weighted_recent_error_g_day: weightedSlope ? weightedSlope.error_g_per_day : null,
+    home_residuals: homeResiduals,
+    margin_assumptions: {
+      health_visitor_g: Math.round(WEIGHT_ERROR_KG.health_visitor * 1000),
+      clinical_g: Math.round(WEIGHT_ERROR_KG.clinical * 1000),
+      home_g: Math.round(WEIGHT_ERROR_KG.home * 1000),
+      uncertain_g: Math.round(WEIGHT_ERROR_KG.uncertain * 1000),
+    },
+  };
+
+  const latestWeight = weightPts.length ? weightPts[weightPts.length - 1] : null;
+  const birthWeight = weightPts.length ? weightPts[0] : null;
+  let recentGainGDay: number | null = null;
+  let recentGainErrorGDay: number | null = null;
+  let recentGainLabel = "Latest weigh-in trend";
+
+  if (latestHvGain) {
+    recentGainGDay = latestHvGain.g_per_day;
+    recentGainErrorGDay = latestHvGain.error_g_per_day;
+    recentGainLabel = `HV ${latestHvGain.from_date.slice(5)} → ${latestHvGain.to_date.slice(5)}`;
+  } else if (clinicalIntervals.length) {
+    const lc = clinicalIntervals[clinicalIntervals.length - 1];
+    recentGainGDay = lc.g_per_day;
+    recentGainErrorGDay = lc.error_g_per_day;
+    recentGainLabel = `Clinical ${lc.from_date.slice(5)} → ${lc.to_date.slice(5)}`;
+  } else if (allIntervals.length) {
+    const la = allIntervals[allIntervals.length - 1];
+    recentGainGDay = la.g_per_day;
+    recentGainErrorGDay = la.error_g_per_day;
+  }
+
+  const kpis = {
+    days_tracked: numDays,
+    total_actions: actions.length,
+    latest_weight_kg: latestWeight ? latestWeight.value : null,
+    latest_weight_pct: latestWeight ? latestWeight.percentile : null,
+    weight_gain_from_birth_kg:
+      latestWeight && birthWeight ? round2(latestWeight.value - birthWeight.value) : null,
+    recent_gain_g_day: recentGainGDay,
+    recent_gain_error_g_day: recentGainErrorGDay,
+    recent_gain_label: recentGainLabel,
+    avg7_sleep_h: avg7SleepH,
+    avg7_longest_stretch_h: avg7LongestH,
+    longest_sleep_ever: longestSleepEver,
+    avg7_feeds_day: avg7FeedsDay,
+    avg7_diapers_day: avg7DiapersDay,
+    vitd_adherence_pct: round1((vitdDays / numDays) * 100),
+    vitd_days: vitdDays,
+    vitd_streak: vitdStreak,
+  };
+
+  const insights: InsightItem[] = [];
+  if (sleepWeekly.length >= 4) {
+    const [dStart, dEnd] = daytimeRange.split("-");
+    const earlyNightPct = round1((sleepWeekly[0].night_pct + sleepWeekly[1].night_pct) / 2);
+    const recentNightPct = round1(
+      (sleepWeekly[sleepWeekly.length - 2].night_pct + sleepWeekly[sleepWeekly.length - 1].night_pct) / 2
+    );
+    const earlyNightH = round1((sleepWeekly[0].avg_night_h + sleepWeekly[1].avg_night_h) / 2);
+    const recentNightH = round1(
+      (sleepWeekly[sleepWeekly.length - 2].avg_night_h + sleepWeekly[sleepWeekly.length - 1].avg_night_h) / 2
+    );
+    const earlyDayH = round1((sleepWeekly[0].avg_day_h + sleepWeekly[1].avg_day_h) / 2);
+    const recentDayH = round1(
+      (sleepWeekly[sleepWeekly.length - 2].avg_day_h + sleepWeekly[sleepWeekly.length - 1].avg_day_h) / 2
+    );
+
+    insights.push({
+      title: "Circadian Maturation",
+      badge: "Sleep Rhythm",
+      text: `Night-window sleep (${dEnd}–${dStart}) rose from ${earlyNightPct}% (${earlyNightH}h) in Weeks 1–2 to ${recentNightPct}% (${recentNightH}h) in the latest 2 weeks, while daytime sleep shifted from ${earlyDayH}h to ${recentDayH}h.`,
+    });
+  }
+
+  insights.push({
+    title: "Tongue-Tie Release Impact",
+    badge: "Feeding Efficiency",
+    text: `Before the 24 Sep procedure, breastfeeding averaged ${tongueTieComparison.before.avg_session_min} min/session (${tongueTieComparison.before.daily_min} min/day). Afterwards, sessions shortened to ${tongueTieComparison.after.avg_session_min} min/session (${tongueTieComparison.after.daily_min} min/day) across ${tongueTieComparison.after.sessions_per_day} feeds/day.`,
+  });
+
+  if (longestSleepEver.dur_min > 0) {
+    insights.push({
+      title: "Longest Sleep Stretch",
+      badge: "Milestone",
+      text: `Record unbroken sleep of ${round1(longestSleepEver.dur_min / 60)}h (${longestSleepEver.start_iso} → ${longestSleepEver.end_iso}).`,
+    });
+  }
+
+  if (latestWeight && latestHvGain) {
+    insights.push({
+      title: "Health Visitor Weight Gain",
+      badge: "Calibrated ±20g",
+      text: `Between Health Visitor checks (${latestHvGain.from_date} → ${latestHvGain.to_date}), Elwin gained +${latestHvGain.delta_g}g over ${latestHvGain.days}d: ${latestHvGain.g_per_day} ± ${latestHvGain.error_g_per_day} g/day (${latestHvGain.g_per_week} g/wk), reaching ${latestWeight.value} kg (WHO p${latestWeight.percentile}).`,
+    });
+  } else if (latestWeight && recentGainGDay !== null) {
+    insights.push({
+      title: "Steady Growth Velocity",
+      badge: "WHO Percentile",
+      text: `Latest weight ${latestWeight.value} kg (${latestWeight.percentile} WHO percentile for boys) with a recent gain rate of ${recentGainGDay} g/day.`,
+    });
+  }
+
+  const ageDaysTotal = diffCalendarDays(birthDate, lastDate);
+  const exerciseBreakdown = [...exerciseByGroup.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([group, count]) => ({ group, count }));
+
+  const exerciseWeeklyArr = Array.from({ length: numWeeks }, (_, w) => ({
+    week: w + 1,
+    label: `W${w + 1}`,
+    counts: Object.fromEntries(exerciseWeekly.get(w)?.entries() || []),
+  }));
+
+  return {
+    meta: {
+      baby_name: babyName,
+      gender,
+      birthday: birthDate,
+      age_days: ageDaysTotal,
+      age_weeks: round1(ageDaysTotal / 7),
+      first_date: firstDate,
+      last_date: lastDate,
+      daytime_range: daytimeRange,
+      timezone: tzName,
+      db_file: dbFileName,
+      generated_at: new Date().toISOString(),
+      action_meta: ACTION_META,
+    },
+    kpis,
+    insights,
+    actogram,
+    circadian: {
+      all: buildCircadian("all"),
+      early: buildCircadian("early"),
+      recent: buildCircadian("recent"),
+    },
+    sleep: {
+      daily: sleepDaily,
+      weekly: sleepWeekly,
+    },
+    feeding: {
+      daily: feedingDaily,
+      side_balance: sideBalance,
+      tongue_tie_comparison: tongueTieComparison,
+      intervals_by_week: intervalsByWeek,
+    },
+    growth: {
+      weight: weightPts,
+      length: lengthPts,
+      head: headPts,
+      who_curves: {
+        weight: whoCurvesSeries(maxAgeWeeks, WHO_BOYS_WEIGHT_KG),
+        length: whoCurvesSeries(maxAgeWeeks, WHO_BOYS_LENGTH_CM),
+        head: whoCurvesSeries(maxAgeWeeks, WHO_BOYS_HEAD_CM),
+      },
+      weight_assessment: weightAssessment,
+    },
+    milestones_and_health: {
+      moments,
+      vaccinations,
+      doctor_visits: doctorVisits,
+      temperatures,
+      symptoms,
+      paracetamol: paracetamolEvents,
+    },
+    activities_and_diapers: {
+      diapers_daily: diapersDaily,
+      walks_daily: walksDaily,
+      tummy_daily: tummyDaily,
+      exercise_breakdown: exerciseBreakdown,
+      exercise_weekly: exerciseWeeklyArr,
+      vitamin_d_calendar: vitdCalendar,
+      caregivers,
+    },
+  };
+}

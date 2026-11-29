@@ -1,0 +1,314 @@
+export interface ActionMeta {
+  label: string;
+  color: string;
+}
+
+export interface BabyMeta {
+  baby_name: string;
+  gender: string;
+  birthday: string;
+  age_days: number;
+  age_weeks: number;
+  first_date: string;
+  last_date: string;
+  daytime_range: string;
+  timezone: string;
+  db_file: string;
+  generated_at: string;
+  action_meta: Record<string, ActionMeta>;
+}
+
+export interface LongestSleepRecord {
+  dur_min: number;
+  date: string;
+  start_iso: string;
+  end_iso: string;
+}
+
+export interface KpiSummary {
+  days_tracked: number;
+  total_actions: number;
+  latest_weight_kg: number | null;
+  latest_weight_pct: number | null;
+  weight_gain_from_birth_kg: number | null;
+  recent_gain_g_day: number | null;
+  recent_gain_error_g_day: number | null;
+  recent_gain_label: string;
+  avg7_sleep_h: number;
+  avg7_longest_stretch_h: number;
+  longest_sleep_ever: LongestSleepRecord;
+  avg7_feeds_day: number;
+  avg7_diapers_day: number;
+  vitd_adherence_pct: number;
+  vitd_days: number;
+  vitd_streak: number;
+}
+
+export interface InsightItem {
+  title: string;
+  badge: string;
+  text: string;
+}
+
+export interface ActogramEvent {
+  type: string;
+  start_h: number;
+  end_h: number;
+  dur_min: number;
+  volume?: number;
+  group: string;
+  notes: string;
+}
+
+export interface ActogramDay {
+  date: string;
+  day_num: number;
+  week_num: number;
+  events: ActogramEvent[];
+  milestones: string[];
+}
+
+export interface CircadianHour {
+  hour: number;
+  sleep_pct: number;
+  feed_per_day: number;
+}
+
+export interface CircadianProfile {
+  all: CircadianHour[];
+  early: CircadianHour[];
+  recent: CircadianHour[];
+}
+
+export interface SleepDaily {
+  date: string;
+  day_num: number;
+  total_min: number;
+  day_min: number;
+  night_min: number;
+  rolling7_total_min: number;
+  nap_count: number;
+  avg_nap_min: number;
+  longest_stretch_min: number;
+}
+
+export interface SleepWeekly {
+  week: number;
+  label: string;
+  start_date: string;
+  end_date: string;
+  avg_total_h: number;
+  avg_night_h: number;
+  avg_day_h: number;
+  night_pct: number;
+  avg_longest_h: number;
+  max_longest_h: number;
+  avg_naps: number;
+  avg_wake_window_min: number;
+}
+
+export interface FeedingDaily {
+  date: string;
+  day_num: number;
+  bf_count: number;
+  bf_total_min: number;
+  bf_left_min: number;
+  bf_right_min: number;
+  bottle_count: number;
+  bottle_bm_ml: number;
+  bottle_formula_ml: number;
+  bottle_other_ml: number;
+  pump_count: number;
+  pump_ml: number;
+}
+
+export interface SideBalance {
+  left_min: number;
+  right_min: number;
+  left_sessions: number;
+  right_sessions: number;
+}
+
+export interface TongueTiePeriodStats {
+  days: number;
+  sessions: number;
+  sessions_per_day: number;
+  avg_session_min: number;
+  daily_min: number;
+}
+
+export interface TongueTieComparison {
+  procedure_date: string;
+  before: TongueTiePeriodStats;
+  after: TongueTiePeriodStats;
+}
+
+export interface FeedIntervalWeek {
+  week: number;
+  label: string;
+  median_h: number;
+  avg_h: number;
+  count: number;
+}
+
+export type WeightSource = "health_visitor" | "clinical" | "home" | "uncertain";
+
+export interface GrowthPoint {
+  date: string;
+  age_days: number;
+  age_weeks: number;
+  value: number;
+  percentile: number;
+  gain_g_day?: number | null;
+  source?: WeightSource;
+  error_kg?: number;
+  clinical_residual_kg?: number | null;
+  notes: string;
+}
+
+export interface WeightGainInterval {
+  from_date: string;
+  to_date: string;
+  from_age_days: number;
+  to_age_days: number;
+  days: number;
+  from_kg: number;
+  to_kg: number;
+  delta_g: number;
+  g_per_day: number;
+  g_per_week: number;
+  error_g_per_day: number;
+  from_pct: number;
+  to_pct: number;
+  from_source: WeightSource;
+  to_source: WeightSource;
+}
+
+export interface HomeWeighInResidual {
+  date: string;
+  age_weeks: number;
+  measured_kg: number;
+  clinical_interp_kg: number;
+  residual_g: number;
+  error_kg: number;
+  within_margin: boolean;
+  notes: string;
+}
+
+export interface WeightAssessment {
+  hv_intervals: WeightGainInterval[];
+  clinical_intervals: WeightGainInterval[];
+  all_intervals: WeightGainInterval[];
+  latest_hv_gain: WeightGainInterval | null;
+  overall_hv_gain: WeightGainInterval | null;
+  weighted_recent_g_day: number | null;
+  weighted_recent_error_g_day: number | null;
+  home_residuals: HomeWeighInResidual[];
+  margin_assumptions: {
+    health_visitor_g: number;
+    clinical_g: number;
+    home_g: number;
+    uncertain_g: number;
+  };
+}
+
+export interface WhoCurvePoint {
+  week: number;
+  day: number;
+  p3: number;
+  p15: number;
+  p50: number;
+  p85: number;
+  p97: number;
+}
+
+export type GrowthMetricKey = "weight" | "length" | "head";
+
+export interface GrowthSection {
+  weight: GrowthPoint[];
+  length: GrowthPoint[];
+  head: GrowthPoint[];
+  who_curves: Record<GrowthMetricKey, WhoCurvePoint[]>;
+  weight_assessment: WeightAssessment;
+}
+
+export interface MilestonesAndHealth {
+  moments: Array<{ date: string; description: string }>;
+  vaccinations: Array<{ date: string; time: string; title: string; notes: string }>;
+  doctor_visits: Array<{ date: string; time: string; category: string; notes: string }>;
+  temperatures: Array<{ date: string; time: string; temp_c: number; notes: string }>;
+  symptoms: Array<{ date: string; time: string; symptom: string; notes: string }>;
+  paracetamol: Array<{ date: string; time: string; notes: string }>;
+}
+
+export interface DiaperDaily {
+  date: string;
+  pee_only: number;
+  poo_only: number;
+  both: number;
+  total: number;
+  wet_total: number;
+  dirty_total: number;
+}
+
+export interface WalkDaily {
+  date: string;
+  sling_min: number;
+  bassinet_min: number;
+  other_min: number;
+}
+
+export interface TummyDaily {
+  date: string;
+  awake_min: number;
+  sleep_min: number;
+  other_min: number;
+}
+
+export interface VitaminDDay {
+  date: string;
+  count: number;
+  taken: boolean;
+}
+
+export interface CaregiverSummary {
+  id: string;
+  default_name: string;
+  total: number;
+  share_pct: number;
+  day_count: number;
+  night_count: number;
+  top_types: Array<{ label: string; count: number }>;
+  hourly: number[];
+}
+
+export interface ActivitiesAndDiapers {
+  diapers_daily: DiaperDaily[];
+  walks_daily: WalkDaily[];
+  tummy_daily: TummyDaily[];
+  exercise_breakdown: Array<{ group: string; count: number }>;
+  exercise_weekly: Array<{ week: number; label: string; counts: Record<string, number> }>;
+  vitamin_d_calendar: VitaminDDay[];
+  caregivers: CaregiverSummary[];
+}
+
+export interface AnalyticsResult {
+  meta: BabyMeta;
+  kpis: KpiSummary;
+  insights: InsightItem[];
+  actogram: ActogramDay[];
+  circadian: CircadianProfile;
+  sleep: {
+    daily: SleepDaily[];
+    weekly: SleepWeekly[];
+  };
+  feeding: {
+    daily: FeedingDaily[];
+    side_balance: SideBalance;
+    tongue_tie_comparison: TongueTieComparison;
+    intervals_by_week: FeedIntervalWeek[];
+  };
+  growth: GrowthSection;
+  milestones_and_health: MilestonesAndHealth;
+  activities_and_diapers: ActivitiesAndDiapers;
+}
