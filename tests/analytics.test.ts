@@ -9,7 +9,7 @@ import {
   computeWeightedSlopeGPerDay,
 } from "../src/analytics";
 import { localTimeMs, splitIntervalByLocalDay } from "../src/time";
-import { estimateWhoPercentile, WHO_BOYS_WEIGHT_KG } from "../src/who";
+import { estimateWhoPercentile, WHO_BOYS_WEIGHT_KG, whoCurvesSeries } from "../src/who";
 
 const ROOT = path.resolve(__dirname, "..");
 
@@ -58,9 +58,23 @@ describe("action durations & WHO percentiles", () => {
     expect(ms).toBe(900_000);
   });
 
-  it("estimates WHO percentile ~50th for 3.3 kg boy at birth", () => {
+  it("estimates WHO percentile ~50th for 3.3 kg boy at birth and monotonic 10% curves", () => {
     const pct = estimateWhoPercentile(3.3, 0, WHO_BOYS_WEIGHT_KG);
     expect(pct).toBeCloseTo(50, 1);
+
+    const curves = whoCurvesSeries(12, WHO_BOYS_WEIGHT_KG);
+    const w8 = curves.find((c) => c.week === 8)!;
+    expect(w8.p3).toBeLessThan(w8.p10);
+    expect(w8.p10).toBeLessThan(w8.p20);
+    expect(w8.p20).toBeLessThan(w8.p30);
+    expect(w8.p30).toBeLessThan(w8.p40);
+    expect(w8.p40).toBeLessThan(w8.p50);
+    expect(w8.p50).toBeLessThan(w8.p60);
+    expect(w8.p60).toBeLessThan(w8.p70);
+    expect(w8.p70).toBeLessThan(w8.p80);
+    expect(w8.p80).toBeLessThan(w8.p90);
+    expect(w8.p90).toBeLessThan(w8.p97);
+    expect(estimateWhoPercentile(w8.p30, 8, WHO_BOYS_WEIGHT_KG)).toBeCloseTo(30, 0);
   });
 
   it("classifies weigh-in sources and downweights high-error home outliers", () => {
