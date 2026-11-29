@@ -136,6 +136,24 @@ export function estimateWhoPercentile(
   return Math.round(Math.min(99.5, Math.max(0.5, pct)) * 10) / 10;
 }
 
+function valueAtZ(row: WhoRow, z: number): number {
+  if (z <= WHO_Z_SCORES[0]) {
+    const slope = (row[1] - row[0]) / (WHO_Z_SCORES[1] - WHO_Z_SCORES[0]);
+    return row[0] + (z - WHO_Z_SCORES[0]) * slope;
+  }
+  if (z >= WHO_Z_SCORES[4]) {
+    const slope = (row[4] - row[3]) / (WHO_Z_SCORES[4] - WHO_Z_SCORES[3]);
+    return row[4] + (z - WHO_Z_SCORES[4]) * slope;
+  }
+  for (let i = 0; i < 4; i++) {
+    if (z >= WHO_Z_SCORES[i] && z <= WHO_Z_SCORES[i + 1]) {
+      const frac = (z - WHO_Z_SCORES[i]) / (WHO_Z_SCORES[i + 1] - WHO_Z_SCORES[i]);
+      return row[i] + frac * (row[i + 1] - row[i]);
+    }
+  }
+  return row[2];
+}
+
 export function whoCurvesSeries(maxWeeks: number, table: WhoTable): WhoCurvePoint[] {
   const limit = Math.max(13, Math.ceil(maxWeeks) + 1);
   const keys = Object.keys(table)
@@ -144,8 +162,25 @@ export function whoCurvesSeries(maxWeeks: number, table: WhoTable): WhoCurvePoin
   const rows: WhoCurvePoint[] = [];
   for (const w of keys) {
     if (w <= limit || (rows.length > 0 && rows[rows.length - 1].week < limit)) {
-      const [p3, p15, p50, p85, p97] = table[w];
-      rows.push({ week: w, day: w * 7, p3, p15, p50, p85, p97 });
+      const row = table[w];
+      const [p3, p15, p50, p85, p97] = row;
+      rows.push({
+        week: w,
+        day: w * 7,
+        p3,
+        p10: Math.round(valueAtZ(row, -1.28155) * 1000) / 1000,
+        p15,
+        p20: Math.round(valueAtZ(row, -0.84162) * 1000) / 1000,
+        p30: Math.round(valueAtZ(row, -0.52440) * 1000) / 1000,
+        p40: Math.round(valueAtZ(row, -0.25335) * 1000) / 1000,
+        p50,
+        p60: Math.round(valueAtZ(row, 0.25335) * 1000) / 1000,
+        p70: Math.round(valueAtZ(row, 0.52440) * 1000) / 1000,
+        p80: Math.round(valueAtZ(row, 0.84162) * 1000) / 1000,
+        p85,
+        p90: Math.round(valueAtZ(row, 1.28155) * 1000) / 1000,
+        p97,
+      });
     }
   }
   return rows;

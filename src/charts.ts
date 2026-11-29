@@ -644,19 +644,38 @@ export function renderGrowthWhoChart(
   fillBand("p3", "p97", "rgba(47, 111, 94, 0.08)");
   fillBand("p15", "p85", "rgba(47, 111, 94, 0.14)");
 
-  // Draw all 5 WHO percentile lines with right-end labels
+  // Draw light WHO percentile lines every 10% plus 3rd/97th bounds
+  type PctKey =
+    | "p3"
+    | "p10"
+    | "p20"
+    | "p30"
+    | "p40"
+    | "p50"
+    | "p60"
+    | "p70"
+    | "p80"
+    | "p90"
+    | "p97";
+
   const pctLines: Array<{
-    key: "p3" | "p15" | "p50" | "p85" | "p97";
+    key: PctKey;
     label: string;
     dash: number[];
     width: number;
     color: string;
   }> = [
-    { key: "p3", label: "3rd", dash: [2, 3], width: 1, color: "rgba(47, 111, 94, 0.52)" },
-    { key: "p15", label: "15th", dash: [4, 4], width: 1.1, color: "rgba(47, 111, 94, 0.65)" },
+    { key: "p3", label: "3rd", dash: [2, 3], width: 0.85, color: "rgba(47, 111, 94, 0.34)" },
+    { key: "p10", label: "10th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p20", label: "20th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p30", label: "30th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p40", label: "40th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
     { key: "p50", label: "50th", dash: [6, 3], width: 1.6, color: "rgba(47, 111, 94, 0.9)" },
-    { key: "p85", label: "85th", dash: [4, 4], width: 1.1, color: "rgba(47, 111, 94, 0.65)" },
-    { key: "p97", label: "97th", dash: [2, 3], width: 1, color: "rgba(47, 111, 94, 0.52)" },
+    { key: "p60", label: "60th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p70", label: "70th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p80", label: "80th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p90", label: "90th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
+    { key: "p97", label: "97th", dash: [2, 3], width: 0.85, color: "rgba(47, 111, 94, 0.34)" },
   ];
 
   for (const spec of pctLines) {
@@ -673,13 +692,26 @@ export function renderGrowthWhoChart(
     });
     ctx.stroke();
     ctx.restore();
+  }
 
-    if (curves.length > 0) {
-      const lastC = curves[curves.length - 1];
-      ctx.fillStyle = spec.color;
-      ctx.font = spec.key === "p50" ? "bold 10.5px sans-serif" : "10px sans-serif";
-      ctx.textAlign = "left";
-      ctx.fillText(spec.label, xOf(lastC.week) + 5, yOf(lastC[spec.key]) + 3.5);
+  if (curves.length > 0) {
+    const lastC = curves[curves.length - 1];
+    // Prioritize 50th median label first, then even deciles, then remaining bounds
+    const labelOrder = [...pctLines].sort((a, b) => {
+      if (a.key === "p50") return -1;
+      if (b.key === "p50") return 1;
+      return 0;
+    });
+    const placedLabelYs: number[] = [];
+    for (const spec of labelOrder) {
+      const ly = yOf(lastC[spec.key]);
+      if (placedLabelYs.every((prevY) => Math.abs(prevY - ly) >= 8.5)) {
+        placedLabelYs.push(ly);
+        ctx.fillStyle = spec.key === "p50" ? "rgba(47, 111, 94, 0.98)" : "rgba(110, 145, 132, 0.85)";
+        ctx.font = spec.key === "p50" ? "bold 10.5px sans-serif" : "9px sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(spec.label, xOf(lastC.week) + 5, ly + 3);
+      }
     }
   }
 

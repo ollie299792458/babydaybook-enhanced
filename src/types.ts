@@ -216,9 +216,17 @@ export interface WhoCurvePoint {
   week: number;
   day: number;
   p3: number;
+  p10: number;
   p15: number;
+  p20: number;
+  p30: number;
+  p40: number;
   p50: number;
+  p60: number;
+  p70: number;
+  p80: number;
   p85: number;
+  p90: number;
   p97: number;
 }
 
