@@ -1,0 +1,22 @@
+# Baby Daybook database backups (keep personal data out of git)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Node / Vite build artifacts
+node_modules/
+dist/
+.vite/
+*.local
+
+# OS artifacts
+.DS_Store
+Thumbs.db
