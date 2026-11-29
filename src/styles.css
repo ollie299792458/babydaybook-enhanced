@@ -400,6 +400,10 @@ h3 {
   height: 300px;
 }
 
+.canvas-wrap.medium {
+  height: 380px;
+}
+
 .canvas-wrap.tall {
   height: 540px;
 }
