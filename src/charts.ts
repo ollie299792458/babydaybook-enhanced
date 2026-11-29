@@ -583,7 +583,7 @@ export function renderGrowthWhoChart(
 ): void {
   const canvas = getCanvas(canvasId);
   const { ctx, w, h } = setupCanvas(canvas);
-  const pad = { left: 52, right: 24, top: 22, bottom: 34 };
+  const pad = { left: 52, right: 42, top: 22, bottom: 34 };
   const plotW = w - pad.left - pad.right;
   const plotH = h - pad.top - pad.bottom;
 
@@ -641,22 +641,47 @@ export function renderGrowthWhoChart(
     ctx.fill();
   };
 
-  fillBand("p3", "p97", "rgba(47, 111, 94, 0.10)");
-  fillBand("p15", "p85", "rgba(47, 111, 94, 0.16)");
+  fillBand("p3", "p97", "rgba(47, 111, 94, 0.08)");
+  fillBand("p15", "p85", "rgba(47, 111, 94, 0.14)");
 
-  ctx.save();
-  ctx.strokeStyle = "rgba(47, 111, 94, 0.7)";
-  ctx.setLineDash([5, 4]);
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  curves.forEach((c, idx) => {
-    const x = xOf(c.week);
-    const y = yOf(c.p50);
-    if (idx === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-  ctx.restore();
+  // Draw all 5 WHO percentile lines with right-end labels
+  const pctLines: Array<{
+    key: "p3" | "p15" | "p50" | "p85" | "p97";
+    label: string;
+    dash: number[];
+    width: number;
+    color: string;
+  }> = [
+    { key: "p3", label: "3rd", dash: [2, 3], width: 1, color: "rgba(47, 111, 94, 0.52)" },
+    { key: "p15", label: "15th", dash: [4, 4], width: 1.1, color: "rgba(47, 111, 94, 0.65)" },
+    { key: "p50", label: "50th", dash: [6, 3], width: 1.6, color: "rgba(47, 111, 94, 0.9)" },
+    { key: "p85", label: "85th", dash: [4, 4], width: 1.1, color: "rgba(47, 111, 94, 0.65)" },
+    { key: "p97", label: "97th", dash: [2, 3], width: 1, color: "rgba(47, 111, 94, 0.52)" },
+  ];
+
+  for (const spec of pctLines) {
+    ctx.save();
+    ctx.strokeStyle = spec.color;
+    ctx.setLineDash(spec.dash);
+    ctx.lineWidth = spec.width;
+    ctx.beginPath();
+    curves.forEach((c, idx) => {
+      const x = xOf(c.week);
+      const y = yOf(c[spec.key]);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    if (curves.length > 0) {
+      const lastC = curves[curves.length - 1];
+      ctx.fillStyle = spec.color;
+      ctx.font = spec.key === "p50" ? "bold 10.5px sans-serif" : "10px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(spec.label, xOf(lastC.week) + 5, yOf(lastC[spec.key]) + 3.5);
+    }
+  }
 
   // Connect calibrated clinical points (or HV-only if filtered to HV) so noisy home points do not zigzag the curve
   const linePts = isWeight
@@ -669,7 +694,7 @@ export function renderGrowthWhoChart(
 
   if (linePts.length >= 2) {
     ctx.strokeStyle = isWeight ? "#0F766E" : "#d9467a";
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
     linePts.forEach((p, idx) => {
       const x = xOf(p.age_weeks);
@@ -690,46 +715,46 @@ export function renderGrowthWhoChart(
       const yBot = yOf(p.value - errKg);
       ctx.strokeStyle =
         p.source === "health_visitor" || p.source === "clinical"
-          ? "rgba(15, 118, 110, 0.45)"
-          : "rgba(100, 116, 139, 0.45)";
+          ? "rgba(20, 184, 166, 0.85)"
+          : "rgba(148, 163, 184, 0.88)";
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(x, yTop);
       ctx.lineTo(x, yBot);
-      ctx.moveTo(x - 3, yTop);
-      ctx.lineTo(x + 3, yTop);
-      ctx.moveTo(x - 3, yBot);
-      ctx.lineTo(x + 3, yBot);
+      ctx.moveTo(x - 3.5, yTop);
+      ctx.lineTo(x + 3.5, yTop);
+      ctx.moveTo(x - 3.5, yBot);
+      ctx.lineTo(x + 3.5, yBot);
       ctx.stroke();
     }
 
     if (isWeight && p.source === "health_visitor") {
       ctx.fillStyle = "#0F766E";
       ctx.beginPath();
-      ctx.moveTo(x, y - 6);
-      ctx.lineTo(x + 6, y);
-      ctx.lineTo(x, y + 6);
-      ctx.lineTo(x - 6, y);
+      ctx.moveTo(x, y - 3.8);
+      ctx.lineTo(x + 3.8, y);
+      ctx.lineTo(x, y + 3.8);
+      ctx.lineTo(x - 3.8, y);
       ctx.closePath();
       ctx.fill();
       ctx.strokeStyle = "#fff";
-      ctx.lineWidth = 1.4;
+      ctx.lineWidth = 1;
       ctx.stroke();
     } else if (!isWeight || p.source === "clinical") {
       ctx.fillStyle = "#d9467a";
       ctx.beginPath();
-      ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+      ctx.arc(x, y, 2.6, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "#fff";
-      ctx.lineWidth = 1.3;
+      ctx.lineWidth = 1;
       ctx.stroke();
     } else {
       ctx.fillStyle = cssVar("--surface");
       ctx.beginPath();
-      ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.arc(x, y, 2.2, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "#64748b";
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.3;
       ctx.stroke();
     }
   }
