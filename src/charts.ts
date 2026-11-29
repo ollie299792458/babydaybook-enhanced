@@ -1,10 +1,16 @@
+import {
+  buildStandardCurves,
+  estimatePercentileForStandard,
+  type CentileDisplayMode,
+  type GrowthStandardId,
+} from "./growthStandards";
 import type {
   ActogramDay,
   FeedIntervalWeek,
+  GrowthMetricKey,
   GrowthPoint,
   SleepDaily,
   WeightGainInterval,
-  WhoCurvePoint,
 } from "./types";
 
 export type WeightSourceFilter = "all" | "hv" | "clinical";
@@ -577,35 +583,48 @@ export function renderFeedIntervalChart(canvasId: string, rows: FeedIntervalWeek
 export function renderGrowthWhoChart(
   canvasId: string,
   pts: GrowthPoint[],
-  curves: WhoCurvePoint[],
+  metric: GrowthMetricKey,
   unit: string,
-  sourceFilter: WeightSourceFilter = "all"
+  sourceFilter: WeightSourceFilter = "all",
+  standardId: GrowthStandardId = "uk-who-infant",
+  centileMode: CentileDisplayMode = "standard+deciles"
 ): void {
   const canvas = getCanvas(canvasId);
   const { ctx, w, h } = setupCanvas(canvas);
-  const pad = { left: 52, right: 42, top: 22, bottom: 34 };
+  const pad = { left: 52, right: 48, top: 22, bottom: 34 };
   const plotW = w - pad.left - pad.right;
   const plotH = h - pad.top - pad.bottom;
 
-  const isWeight = unit === "kg";
-  const visiblePts = !isWeight
-    ? pts
-    : pts.filter((p) => {
-        if (sourceFilter === "hv") return p.source === "health_visitor";
-        if (sourceFilter === "clinical") {
-          return p.source === "health_visitor" || p.source === "clinical";
-        }
-        return true;
-      });
+  const isWeight = metric === "weight";
+  const maxAgeWeeks = Math.max(0, ...pts.map((p) => p.age_weeks));
+  const stdCurves = buildStandardCurves(maxAgeWeeks, metric, standardId, centileMode);
+  const maxW = stdCurves.meta.isNewbornView
+    ? stdCurves.xMaxWeeks
+    : Math.max(stdCurves.xMaxWeeks, maxAgeWeeks);
 
-  const maxW = Math.max(12, ...curves.map((c) => c.week), ...visiblePts.map((p) => p.age_weeks));
-  const allVals = [...curves.flatMap((c) => [c.p3, c.p97]), ...visiblePts.map((p) => p.value)];
+  const visiblePts = pts.filter((p) => {
+    if (stdCurves.meta.isNewbornView && p.age_weeks > maxW) return false;
+    if (!isWeight) return true;
+    if (sourceFilter === "hv") return p.source === "health_visitor";
+    if (sourceFilter === "clinical") {
+      return p.source === "health_visitor" || p.source === "clinical";
+    }
+    return true;
+  });
+
+  const allVals = [
+    ...stdCurves.outerBand.points.flatMap((b) => [b.low, b.high]),
+    ...stdCurves.lines.flatMap((l) => l.points.map((p) => p.value)),
+    ...stdCurves.birthRefPoints.map((b) => b.value),
+    ...visiblePts.map((p) => p.value),
+  ];
   const minV = Math.floor(Math.min(...allVals) * 0.94 * 10) / 10;
   const maxV = Math.ceil(Math.max(...allVals) * 1.04 * 10) / 10;
 
   const xOf = (wk: number) => pad.left + (wk / maxW) * plotW;
   const yOf = (val: number) => pad.top + plotH - ((val - minV) / Math.max(0.1, maxV - minV)) * plotH;
 
+  // Grid & Y labels
   ctx.strokeStyle = cssVar("--grid-line");
   ctx.fillStyle = cssVar("--muted");
   ctx.font = "11px sans-serif";
@@ -620,73 +639,115 @@ export function renderGrowthWhoChart(
     ctx.fillText(`${v.toFixed(1)} ${unit}`, pad.left - 6, y + 4);
   }
 
+  // X labels (days in Newborn view, weeks in Infant view)
   ctx.textAlign = "center";
-  for (let wk = 0; wk <= Math.floor(maxW); wk += 2) {
-    ctx.fillText(`W${wk}`, xOf(wk), pad.top + plotH + 18);
+  if (stdCurves.meta.isNewbornView) {
+    for (let day = 0; day <= 28; day += 7) {
+      const x = xOf(day / 7);
+      ctx.fillText(`D${day}`, x, pad.top + plotH + 18);
+    }
+  } else {
+    for (let wk = 0; wk <= Math.floor(maxW); wk += 2) {
+      ctx.fillText(`W${wk}`, xOf(wk), pad.top + plotH + 18);
+    }
   }
 
-  const fillBand = (lowKey: "p3" | "p15", highKey: "p97" | "p85", fillStyle: string) => {
+  // Subtle 0-2w postnatal transition shading for UK-WHO
+  if (stdCurves.meta.hasBirthGap) {
+    const gapW = xOf(2) - xOf(0);
+    ctx.fillStyle = "rgba(148, 163, 184, 0.08)";
+    ctx.fillRect(xOf(0), pad.top, gapW, plotH);
+    ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
+    ctx.font = "9.5px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("0–2w loss/regain", xOf(1), pad.top + 13);
+  }
+
+  // Newborn physiological weight-loss reference band (-7% to -10% across D0..D14)
+  const birthPt = isWeight ? pts[0] : undefined;
+  if (stdCurves.meta.isNewbornView && isWeight && birthPt) {
+    const bw = birthPt.value;
+    const y7 = yOf(bw * 0.93);
+    const y10 = yOf(bw * 0.9);
+    ctx.fillStyle = "rgba(217, 119, 6, 0.13)";
+    ctx.fillRect(xOf(0), y7, xOf(2) - xOf(0), Math.max(2, y10 - y7));
+
+    ctx.save();
+    ctx.strokeStyle = "rgba(217, 119, 6, 0.7)";
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), yOf(bw));
+    ctx.lineTo(xOf(2), yOf(bw));
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = "#d97706";
+    ctx.font = "9.5px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("-7% to -10% typical loss", xOf(0.15), y10 + 11);
+  }
+
+  // Shaded outer & inner bands
+  const fillBand = (ptsBand: Array<{ week: number; low: number; high: number }>, fillStyle: string) => {
+    if (!ptsBand.length) return;
     ctx.fillStyle = fillStyle;
     ctx.beginPath();
-    curves.forEach((c, idx) => {
-      const x = xOf(c.week);
-      const y = yOf(c[highKey]);
+    ptsBand.forEach((b, idx) => {
+      const x = xOf(b.week);
+      const y = yOf(b.high);
       if (idx === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
-    for (let i = curves.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOf(curves[i].week), yOf(curves[i][lowKey]));
+    for (let i = ptsBand.length - 1; i >= 0; i--) {
+      ctx.lineTo(xOf(ptsBand[i].week), yOf(ptsBand[i].low));
     }
     ctx.closePath();
     ctx.fill();
   };
 
-  fillBand("p3", "p97", "rgba(47, 111, 94, 0.08)");
-  fillBand("p15", "p85", "rgba(47, 111, 94, 0.14)");
+  fillBand(stdCurves.outerBand.points, "rgba(47, 111, 94, 0.08)");
+  fillBand(stdCurves.innerBand.points, "rgba(47, 111, 94, 0.14)");
 
-  // Draw light WHO percentile lines every 10% plus 3rd/97th bounds
-  type PctKey =
-    | "p3"
-    | "p10"
-    | "p20"
-    | "p30"
-    | "p40"
-    | "p50"
-    | "p60"
-    | "p70"
-    | "p80"
-    | "p90"
-    | "p97";
+  // UK90 Birth centile markers at W0
+  if (stdCurves.birthRefPoints.length) {
+    for (const br of stdCurves.birthRefPoints) {
+      const y = yOf(br.value);
+      ctx.strokeStyle =
+        br.pct === 50 ? "rgba(47, 111, 94, 0.9)" : "rgba(110, 145, 132, 0.65)";
+      ctx.lineWidth = br.pct === 50 ? 2 : 1.2;
+      ctx.beginPath();
+      ctx.moveTo(xOf(0) - 3, y);
+      ctx.lineTo(xOf(0) + 4, y);
+      ctx.stroke();
+    }
+  }
 
-  const pctLines: Array<{
-    key: PctKey;
-    label: string;
-    dash: number[];
-    width: number;
-    color: string;
-  }> = [
-    { key: "p3", label: "3rd", dash: [2, 3], width: 0.85, color: "rgba(47, 111, 94, 0.34)" },
-    { key: "p10", label: "10th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p20", label: "20th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p30", label: "30th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p40", label: "40th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p50", label: "50th", dash: [6, 3], width: 1.6, color: "rgba(47, 111, 94, 0.9)" },
-    { key: "p60", label: "60th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p70", label: "70th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p80", label: "80th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p90", label: "90th", dash: [3, 3], width: 0.9, color: "rgba(47, 111, 94, 0.38)" },
-    { key: "p97", label: "97th", dash: [2, 3], width: 0.85, color: "rgba(47, 111, 94, 0.34)" },
-  ];
-
-  for (const spec of pctLines) {
+  // Draw all centile curves
+  for (const line of stdCurves.lines) {
     ctx.save();
-    ctx.strokeStyle = spec.color;
-    ctx.setLineDash(spec.dash);
-    ctx.lineWidth = spec.width;
+    if (line.kind === "median") {
+      ctx.strokeStyle = "rgba(47, 111, 94, 0.92)";
+      ctx.setLineDash([6, 3]);
+      ctx.lineWidth = 1.65;
+    } else if (line.kind === "standard") {
+      ctx.strokeStyle = "rgba(47, 111, 94, 0.56)";
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.05;
+    } else if (line.kind === "bound") {
+      ctx.strokeStyle = "rgba(47, 111, 94, 0.34)";
+      ctx.setLineDash([2, 3]);
+      ctx.lineWidth = 0.85;
+    } else {
+      ctx.strokeStyle = "rgba(47, 111, 94, 0.34)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 0.85;
+    }
+
     ctx.beginPath();
-    curves.forEach((c, idx) => {
-      const x = xOf(c.week);
-      const y = yOf(c[spec.key]);
+    line.points.forEach((pt, idx) => {
+      const x = xOf(pt.week);
+      const y = yOf(pt.value);
       if (idx === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
@@ -694,28 +755,32 @@ export function renderGrowthWhoChart(
     ctx.restore();
   }
 
-  if (curves.length > 0) {
-    const lastC = curves[curves.length - 1];
-    // Prioritize 50th median label first, then even deciles, then remaining bounds
-    const labelOrder = [...pctLines].sort((a, b) => {
-      if (a.key === "p50") return -1;
-      if (b.key === "p50") return 1;
-      return 0;
-    });
-    const placedLabelYs: number[] = [];
-    for (const spec of labelOrder) {
-      const ly = yOf(lastC[spec.key]);
-      if (placedLabelYs.every((prevY) => Math.abs(prevY - ly) >= 8.5)) {
-        placedLabelYs.push(ly);
-        ctx.fillStyle = spec.key === "p50" ? "rgba(47, 111, 94, 0.98)" : "rgba(110, 145, 132, 0.85)";
-        ctx.font = spec.key === "p50" ? "bold 10.5px sans-serif" : "9px sans-serif";
-        ctx.textAlign = "left";
-        ctx.fillText(spec.label, xOf(lastC.week) + 5, ly + 3);
-      }
+  // Right-margin labels prioritizing 50th, then standard centiles, then deciles/bounds
+  const priorityRank = (kind: string): number =>
+    kind === "median" ? 0 : kind === "standard" ? 1 : kind === "bound" ? 2 : 3;
+  const labelOrder = [...stdCurves.lines].sort(
+    (a, b) => priorityRank(a.kind) - priorityRank(b.kind)
+  );
+  const placedLabelYs: number[] = [];
+  for (const line of labelOrder) {
+    const lastPt = line.points[line.points.length - 1];
+    if (!lastPt) continue;
+    const ly = yOf(lastPt.value);
+    if (placedLabelYs.every((prevY) => Math.abs(prevY - ly) >= 8.5)) {
+      placedLabelYs.push(ly);
+      ctx.fillStyle =
+        line.kind === "median"
+          ? "rgba(47, 111, 94, 0.98)"
+          : line.kind === "standard"
+          ? "rgba(95, 145, 128, 0.9)"
+          : "rgba(110, 145, 132, 0.78)";
+      ctx.font = line.kind === "median" ? "bold 10.5px sans-serif" : "9px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(line.label, xOf(lastPt.week) + 5, ly + 3);
     }
   }
 
-  // Connect calibrated clinical points (or HV-only if filtered to HV) so noisy home points do not zigzag the curve
+  // Connect calibrated clinical points (or HV-only if filtered to HV)
   const linePts = isWeight
     ? visiblePts.filter((p) =>
         sourceFilter === "hv"
@@ -809,6 +874,7 @@ export function renderGrowthWhoChart(
       }
     }
     if (!best) return null;
+    const pct = estimatePercentileForStandard(best.value, best.age_weeks, metric, standardId);
     const errLine =
       isWeight && best.error_kg != null
         ? `<div>${escapeHtml(sourceLabels[best.source || "home"])} (±${Math.round(best.error_kg * 1000)}g)</div>`
@@ -817,8 +883,8 @@ export function renderGrowthWhoChart(
       isWeight && best.clinical_residual_kg != null
         ? `<div>vs clinical curve: ${best.clinical_residual_kg >= 0 ? "+" : ""}${Math.round(best.clinical_residual_kg * 1000)}g</div>`
         : "";
-    return `<strong>${best.date} (Week ${best.age_weeks})</strong>
-      <div>${best.value} ${unit} · WHO p${best.percentile}</div>
+    return `<strong>${best.date} (Day ${Math.round(best.age_days)} · W${best.age_weeks})</strong>
+      <div>${best.value} ${unit} · ${escapeHtml(stdCurves.meta.shortLabel)} p${pct}</div>
       ${errLine}${resLine}
       ${best.notes ? `<div style="opacity:.8">${escapeHtml(best.notes)}</div>` : ""}`;
   });

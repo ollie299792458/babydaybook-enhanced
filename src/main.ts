@@ -16,10 +16,19 @@ import {
   type WeightSourceFilter,
 } from "./charts";
 import { analyzeSqliteBytes } from "./dbLoader";
+import {
+  estimatePercentileForStandard,
+  GROWTH_STANDARDS,
+  type CentileDisplayMode,
+  type GrowthStandardId,
+} from "./growthStandards";
 import type { AnalyticsResult, GrowthMetricKey } from "./types";
 
 type TabId = "rhythm" | "sleep" | "feeding" | "growth" | "activities";
 type RangeFilter = "all" | "30" | "14";
+
+const savedStd = (localStorage.getItem("bd_growth_standard") || "uk-who-infant") as GrowthStandardId;
+const savedCentileMode = (localStorage.getItem("bd_centile_mode") || "standard+deciles") as CentileDisplayMode;
 
 const state: {
   data: AnalyticsResult | null;
@@ -28,6 +37,8 @@ const state: {
   showMilestones: boolean;
   growthMetric: GrowthMetricKey;
   weightSource: WeightSourceFilter;
+  growthStandard: GrowthStandardId;
+  centileMode: CentileDisplayMode;
   actogramLayers: Set<string>;
 } = {
   data: null,
@@ -36,6 +47,10 @@ const state: {
   showMilestones: true,
   growthMetric: "weight",
   weightSource: "all",
+  growthStandard: GROWTH_STANDARDS[savedStd] ? savedStd : "uk-who-infant",
+  centileMode: ["standard+deciles", "standard", "deciles"].includes(savedCentileMode)
+    ? savedCentileMode
+    : "standard+deciles",
   actogramLayers: new Set([
     "sleeping",
     "breastfeeding",
@@ -300,16 +315,40 @@ function renderGrowthTab(): void {
   if (!data) return;
   const unitMap: Record<GrowthMetricKey, string> = { weight: "kg", length: "cm", head: "cm" };
   const wa = data.growth.weight_assessment;
+  const stdMeta = GROWTH_STANDARDS[state.growthStandard];
 
   getEl("weightSourceSelector").hidden = state.growthMetric !== "weight";
   getEl("growthLegend").hidden = state.growthMetric !== "weight";
+  setText("growthChartTitle", `Growth Curve — ${stdMeta.title}`);
+  setText("growthChartDesc", stdMeta.description);
+
+  const newbornBanner = getEl("newbornBanner");
+  if (stdMeta.isNewbornView && state.growthMetric === "weight" && data.growth.weight.length >= 2) {
+    const wPts = data.growth.weight;
+    const birth = wPts[0];
+    const first2w = wPts.filter((p) => p.age_days <= 14.5);
+    const nadir = first2w.reduce((min, p) => (p.value < min.value ? p : min), birth);
+    const lossPct = (((nadir.value - birth.value) / birth.value) * 100).toFixed(1);
+    const regainPt = wPts.find((p) => p.age_days > nadir.age_days && p.value >= birth.value);
+    const birthPct = estimatePercentileForStandard(birth.value, birth.age_weeks, "weight", state.growthStandard);
+    newbornBanner.hidden = false;
+    newbornBanner.innerHTML = `<strong>Newborn Check (${escapeHtml(stdMeta.shortLabel)}):</strong> Birth ${birth.value} kg (p${birthPct}) → Nadir ${nadir.value} kg on Day ${Math.round(nadir.age_days)} (${lossPct}%) ${
+      regainPt
+        ? `→ Back above birth weight by <strong>Day ${Math.round(regainPt.age_days)}</strong> (${regainPt.value} kg, typical target ≤14d).`
+        : ""
+    }`;
+  } else {
+    newbornBanner.hidden = true;
+  }
 
   renderGrowthWhoChart(
     "growthWhoCanvas",
     data.growth[state.growthMetric],
-    data.growth.who_curves[state.growthMetric],
+    state.growthMetric,
     unitMap[state.growthMetric],
-    state.weightSource
+    state.weightSource,
+    state.growthStandard,
+    state.centileMode
   );
 
   const velIntervals =
@@ -368,21 +407,33 @@ function renderGrowthTab(): void {
         <h3 style="margin-bottom:8px">Health Visitor Intervals</h3>
         <table class="assessment-table">
           <thead>
-            <tr><th>Period</th><th>Weight</th><th>Gain</th><th>Rate</th><th>WHO Pct</th></tr>
+            <tr><th>Period</th><th>Weight</th><th>Gain</th><th>Rate</th><th>${escapeHtml(stdMeta.shortLabel)} Pct</th></tr>
           </thead>
           <tbody>
             ${
               wa.hv_intervals.length
                 ? wa.hv_intervals
-                    .map(
-                      (iv) => `<tr>
+                    .map((iv) => {
+                      const fromPct = estimatePercentileForStandard(
+                        iv.from_kg,
+                        iv.from_age_days / 7,
+                        "weight",
+                        state.growthStandard
+                      );
+                      const toPct = estimatePercentileForStandard(
+                        iv.to_kg,
+                        iv.to_age_days / 7,
+                        "weight",
+                        state.growthStandard
+                      );
+                      return `<tr>
                     <td>${escapeHtml(iv.from_date.slice(5))} → ${escapeHtml(iv.to_date.slice(5))} (${iv.days}d)</td>
                     <td>${iv.from_kg} → ${iv.to_kg} kg</td>
                     <td>+${iv.delta_g}g</td>
                     <td><strong>${iv.g_per_day} ± ${iv.error_g_per_day}</strong> g/d (${iv.g_per_week}/wk)</td>
-                    <td>p${iv.from_pct} → p${iv.to_pct}</td>
-                  </tr>`
-                    )
+                    <td>p${fromPct} → p${toPct}</td>
+                  </tr>`;
+                    })
                     .join("")
                 : `<tr><td colspan="5">Fewer than 2 Health Visitor weigh-ins</td></tr>`
             }
@@ -622,6 +673,22 @@ function bindUI(): void {
         .forEach((b) => b.classList.toggle("active", b === btn));
       renderGrowthTab();
     });
+  });
+
+  const stdSelect = getEl("growthStandardSelect") as HTMLSelectElement;
+  stdSelect.value = state.growthStandard;
+  stdSelect.addEventListener("change", () => {
+    state.growthStandard = stdSelect.value as GrowthStandardId;
+    localStorage.setItem("bd_growth_standard", state.growthStandard);
+    renderGrowthTab();
+  });
+
+  const centileSelect = getEl("centileModeSelect") as HTMLSelectElement;
+  centileSelect.value = state.centileMode;
+  centileSelect.addEventListener("change", () => {
+    state.centileMode = centileSelect.value as CentileDisplayMode;
+    localStorage.setItem("bd_centile_mode", state.centileMode);
+    renderGrowthTab();
   });
 
   document.querySelectorAll<HTMLButtonElement>("#weightSourceSelector .seg-btn").forEach((btn) => {
