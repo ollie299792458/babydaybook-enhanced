@@ -3,10 +3,13 @@ import path from "node:path";
 import initSqlJs from "sql.js";
 import { describe, expect, it } from "vitest";
 import {
+  buildNapSettingAdvisor,
   classifyWeightSource,
   computeActionDurationMs,
   computeAnalyticsFromDb,
   computeWeightedSlopeGPerDay,
+  consolidateDayNaps,
+  DEFAULT_NAP_CONSOLIDATION_RULES,
 } from "../src/analytics";
 import { localTimeMs, splitIntervalByLocalDay } from "../src/time";
 import { estimateWhoPercentile, WHO_BOYS_WEIGHT_KG, whoCurvesSeries } from "../src/who";
@@ -135,6 +138,39 @@ describe("action durations & WHO percentiles", () => {
       }
     }
   });
+
+  it("consolidates close split naps, micro-dozes, and bedtime-onset sleeps", () => {
+    const t0 = Date.UTC(2026, 10, 28, 10, 0);
+    const episodes = [
+      // Cluster 1: 16m + 5m gap + 57m -> 1 nap (73m sleep)
+      { start_ms: t0, end_ms: t0 + 16 * 60_000, start_h: 10.0, end_h: 10.27, dur_min: 16 },
+      { start_ms: t0 + 21 * 60_000, end_ms: t0 + 78 * 60_000, start_h: 10.35, end_h: 11.3, dur_min: 57 },
+      // Isolated micro-nap: 10m (dropped when min_nap_min=15)
+      { start_ms: t0 + 150 * 60_000, end_ms: t0 + 160 * 60_000, start_h: 12.5, end_h: 12.67, dur_min: 10 },
+      // Two micro fragments close together whose merged sleep >= 15m -> 1 consolidated nap
+      { start_ms: t0 + 240 * 60_000, end_ms: t0 + 250 * 60_000, start_h: 14.0, end_h: 14.17, dur_min: 10 },
+      { start_ms: t0 + 260 * 60_000, end_ms: t0 + 272 * 60_000, start_h: 14.33, end_h: 14.53, dur_min: 12 },
+      // Late evening sleep crossing bedtime (20:42 for 157m -> midpoint ~22:00 >= 21.0)
+      { start_ms: t0 + 642 * 60_000, end_ms: t0 + 799 * 60_000, start_h: 20.7, end_h: 23.32, dur_min: 157 },
+    ];
+
+    const smart = consolidateDayNaps(episodes, DEFAULT_NAP_CONSOLIDATION_RULES, 21);
+    expect(smart.raw_count).toBe(6);
+    expect(smart.merged_fragments).toBe(2);
+    expect(smart.dropped_micro).toBe(1);
+    expect(smart.dropped_bedtime).toBe(1);
+    expect(smart.consolidated_count).toBe(2);
+
+    const noMergeKeepBedtime = consolidateDayNaps(
+      episodes,
+      { merge_gap_min: 0, min_nap_min: 0, exclude_bedtime_onset: false },
+      21
+    );
+    expect(noMergeKeepBedtime.consolidated_count).toBe(6);
+    expect(noMergeKeepBedtime.merged_fragments).toBe(0);
+    expect(noMergeKeepBedtime.dropped_micro).toBe(0);
+    expect(noMergeKeepBedtime.dropped_bedtime).toBe(0);
+  });
 });
 
 function createSyntheticDb(SQL: Awaited<ReturnType<typeof initSqlJs>>) {
@@ -250,6 +286,48 @@ describe("sql.js integration", () => {
       expect(res.activities_and_diapers.exercise_breakdown).toEqual([
         { group: "Swimming", count: 5 },
       ]);
+
+      expect(res.feeding.day_night_daily).toHaveLength(32);
+      expect(res.feeding.day_night_weekly.length).toBeGreaterThanOrEqual(5);
+      expect(res.feeding.bottle_attempts).toHaveLength(32);
+      for (const b of res.feeding.bottle_attempts) {
+        expect(Number.isNaN(b.rolling5_ml)).toBe(false);
+        expect(["taste", "partial", "good", "full"]).toContain(b.tier);
+        expect(["morning", "afternoon", "evening", "night"]).toContain(b.period);
+      }
+
+      const adv = res.sleep.nap_advisor;
+      expect(adv.recommended_nap_count).toBeGreaterThanOrEqual(1);
+      expect(adv.distribution.reduce((s, b) => s + b.probability, 0)).toBeCloseTo(1, 2);
+
+      const expectedAction = (rec: number, cfg: number | null) =>
+        cfg === null ? "set" : rec > cfg ? "raise" : rec < cfg ? "lower" : "keep";
+
+      const adv14Smart = buildNapSettingAdvisor(res.sleep.daily.slice(-14), {
+        configuredAppNapCount: adv.configured_app_nap_count,
+        dayStartHour: adv.day_start_hour,
+        dayEndHour: adv.day_end_hour,
+        lastDate: adv.last_date,
+        lastDateIsPartial: adv.last_date_is_partial,
+        rules: DEFAULT_NAP_CONSOLIDATION_RULES,
+      });
+      expect(adv14Smart.window_days).toBeLessThanOrEqual(adv.window_days);
+      expect(adv14Smart.action).toBe(
+        expectedAction(adv14Smart.recommended_nap_count, adv14Smart.configured_app_nap_count)
+      );
+
+      const adv14Raw = buildNapSettingAdvisor(res.sleep.daily.slice(-14), {
+        configuredAppNapCount: adv.configured_app_nap_count,
+        dayStartHour: adv.day_start_hour,
+        dayEndHour: adv.day_end_hour,
+        lastDate: adv.last_date,
+        lastDateIsPartial: adv.last_date_is_partial,
+        rules: { merge_gap_min: 0, min_nap_min: 0, exclude_bedtime_onset: false },
+      });
+      expect(adv14Smart.consolidated_avg).toBeLessThanOrEqual(adv14Raw.consolidated_avg);
+      expect(adv14Raw.action).toBe(
+        expectedAction(adv14Raw.recommended_nap_count, adv14Raw.configured_app_nap_count)
+      );
 
       const json = JSON.stringify(res);
       expect(json.length).toBeGreaterThan(1_000);

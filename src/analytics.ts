@@ -14,8 +14,15 @@ import type {
   ActogramDay,
   ActogramEvent,
   AnalyticsResult,
+  BottleAttempt,
+  BottleTimeOfDayPeriod,
+  BottleUptakeTier,
   CaregiverSummary,
   CircadianHour,
+  ConsolidatedNapDay,
+  DayNightFeedDaily,
+  DayNightFeedWeekly,
+  DaytimeSleepEpisode,
   DiaperDaily,
   FeedingDaily,
   FeedingEfficiencyComparison,
@@ -25,6 +32,10 @@ import type {
   GrowthPoint,
   HomeWeighInResidual,
   InsightItem,
+  NapConsolidationRules,
+  NapCountBucket,
+  NapSettingAdvisorData,
+  NapSettingRecommendationAction,
   SleepDaily,
   SleepWeekly,
   TummyDaily,
@@ -106,11 +117,295 @@ function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
 }
 
+function quantile(sortedVals: number[], q: number): number {
+  if (!sortedVals.length) return 0;
+  const pos = (sortedVals.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.min(sortedVals.length - 1, lo + 1);
+  const frac = pos - lo;
+  return sortedVals[lo] * (1 - frac) + sortedVals[hi] * frac;
+}
+
+export const DEFAULT_NAP_CONSOLIDATION_RULES: NapConsolidationRules = {
+  merge_gap_min: 20,
+  min_nap_min: 15,
+  exclude_bedtime_onset: true,
+};
+
+function formatHourClock(hourDec: number): string {
+  const clamped = Math.max(0, Math.min(23.99, hourDec));
+  const totMin = Math.round(clamped * 60);
+  const hh = Math.floor(totMin / 60) % 24;
+  const mm = totMin % 60;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+export function consolidateDayNaps(
+  episodes: DaytimeSleepEpisode[],
+  rules: NapConsolidationRules,
+  dayEndHour: number
+): {
+  raw_count: number;
+  consolidated_count: number;
+  merged_fragments: number;
+  dropped_micro: number;
+  dropped_bedtime: number;
+  notes: string[];
+} {
+  if (!episodes.length) {
+    return {
+      raw_count: 0,
+      consolidated_count: 0,
+      merged_fragments: 0,
+      dropped_micro: 0,
+      dropped_bedtime: 0,
+      notes: [],
+    };
+  }
+
+  const sorted = [...episodes].sort((a, b) => a.start_ms - b.start_ms);
+  interface Cluster {
+    start_ms: number;
+    end_ms: number;
+    start_h: number;
+    sleepMin: number;
+    durs: number[];
+    gaps: number[];
+  }
+
+  const clusters: Cluster[] = [];
+  let mergedFragments = 0;
+
+  for (const ep of sorted) {
+    const prev = clusters[clusters.length - 1];
+    if (prev) {
+      const gapMin = (ep.start_ms - prev.end_ms) / 60_000;
+      if (gapMin <= rules.merge_gap_min) {
+        prev.end_ms = Math.max(prev.end_ms, ep.end_ms);
+        prev.sleepMin += ep.dur_min;
+        prev.durs.push(Math.round(ep.dur_min));
+        prev.gaps.push(Math.max(0, Math.round(gapMin)));
+        mergedFragments += 1;
+        continue;
+      }
+    }
+    clusters.push({
+      start_ms: ep.start_ms,
+      end_ms: ep.end_ms,
+      start_h: ep.start_h,
+      sleepMin: ep.dur_min,
+      durs: [Math.round(ep.dur_min)],
+      gaps: [],
+    });
+  }
+
+  const notes: string[] = [];
+  for (const c of clusters) {
+    if (c.durs.length === 2) {
+      notes.push(`Merged ${c.durs[0]}m + ${c.durs[1]}m (${c.gaps[0]}m gap)`);
+    } else if (c.durs.length > 2) {
+      notes.push(`Merged ${c.durs.length} parts (${Math.round(c.sleepMin)}m sleep)`);
+    }
+  }
+
+  let consolidatedCount = 0;
+  let droppedMicro = 0;
+  let droppedBedtime = 0;
+
+  for (const c of clusters) {
+    const spanHours = (c.end_ms - c.start_ms) / 3_600_000;
+    const midpointH = c.start_h + spanHours / 2;
+    if (rules.exclude_bedtime_onset && midpointH >= dayEndHour) {
+      droppedBedtime += 1;
+      notes.push(`Bedtime onset ${formatHourClock(c.start_h)} (${Math.round(c.sleepMin)}m)`);
+      continue;
+    }
+    if (c.sleepMin < rules.min_nap_min) {
+      droppedMicro += 1;
+      notes.push(`${Math.round(c.sleepMin)}m micro-nap ignored`);
+      continue;
+    }
+    consolidatedCount += 1;
+  }
+
+  return {
+    raw_count: sorted.length,
+    consolidated_count: consolidatedCount,
+    merged_fragments: mergedFragments,
+    dropped_micro: droppedMicro,
+    dropped_bedtime: droppedBedtime,
+    notes,
+  };
+}
+
 function median(vals: number[]): number {
   if (!vals.length) return 0;
   const sorted = [...vals].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Builds the App Nap Count Setting Advisor over `dailyRows`, consolidating
+ * split/clustered naps, micro-dozes, and late bedtime sleeps.
+ */
+export function buildNapSettingAdvisor(
+  dailyRows: SleepDaily[],
+  opts: {
+    configuredAppNapCount: number | null;
+    dayStartHour: number;
+    dayEndHour: number;
+    lastDate: string;
+    lastDateIsPartial: boolean;
+    rules?: NapConsolidationRules;
+  }
+): NapSettingAdvisorData {
+  const {
+    configuredAppNapCount,
+    dayStartHour,
+    dayEndHour,
+    lastDate,
+    lastDateIsPartial,
+  } = opts;
+  const rules = opts.rules ?? DEFAULT_NAP_CONSOLIDATION_RULES;
+
+  const baseDays = dailyRows.map((d) => ({
+    date: d.date,
+    ...consolidateDayNaps(d.daytime_sleeps, rules, dayEndHour),
+  }));
+
+  const consolidatedDaily: ConsolidatedNapDay[] = baseDays.map((row, idx) => {
+    let winSum = 0;
+    let winCnt = 0;
+    for (let j = Math.max(0, idx - 6); j <= idx; j++) {
+      winSum += baseDays[j].consolidated_count;
+      winCnt += 1;
+    }
+    return {
+      ...row,
+      rolling7_consolidated: round1(winSum / winCnt),
+    };
+  });
+
+  const fullDays = consolidatedDaily.filter(
+    (d) => d.raw_count > 0 && !(lastDateIsPartial && d.date === lastDate)
+  );
+  const windowDays = fullDays.length;
+  const consCounts = fullDays.map((d) => d.consolidated_count);
+  const rawCounts = fullDays.map((d) => d.raw_count);
+  const sortedCons = [...consCounts].sort((a, b) => a - b);
+
+  const consolidatedAvg = consCounts.length
+    ? round1(consCounts.reduce((s, x) => s + x, 0) / consCounts.length)
+    : 0;
+  const rawAvg = rawCounts.length
+    ? round1(rawCounts.reduce((s, x) => s + x, 0) / rawCounts.length)
+    : 0;
+  const rawMed = consCounts.length ? median(consCounts) : 0;
+  const consolidatedMedian = round1(rawMed);
+  const consolidatedP25 = sortedCons.length ? round1(quantile(sortedCons, 0.25)) : 0;
+  const consolidatedP75 = sortedCons.length ? round1(quantile(sortedCons, 0.75)) : 0;
+
+  const freqMap = new Map<number, number>();
+  for (const c of consCounts) {
+    freqMap.set(c, (freqMap.get(c) || 0) + 1);
+  }
+  const distribution: NapCountBucket[] = [...freqMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([nap_count, days]) => ({
+      nap_count,
+      probability: windowDays > 0 ? round4(days / windowDays) : 0,
+      days,
+    }));
+
+  let consolidatedMode = consCounts.length ? consCounts[0] : 0;
+  let bestFreq = -1;
+  for (const b of distribution) {
+    if (
+      b.days! > bestFreq ||
+      (b.days === bestFreq &&
+        Math.abs(b.nap_count - consolidatedAvg) < Math.abs(consolidatedMode - consolidatedAvg))
+    ) {
+      bestFreq = b.days!;
+      consolidatedMode = b.nap_count;
+    }
+  }
+
+  let recommendedNapCount = configuredAppNapCount ?? 0;
+  if (consCounts.length > 0) {
+    const frac = rawMed - Math.floor(rawMed);
+    if (Math.abs(frac - 0.5) < 1e-6) {
+      const lo = Math.floor(rawMed);
+      const hi = Math.ceil(rawMed);
+      recommendedNapCount =
+        Math.abs(consolidatedAvg - hi) < Math.abs(consolidatedAvg - lo) ? hi : lo;
+    } else {
+      recommendedNapCount = Math.round(rawMed);
+    }
+  }
+
+  let action: NapSettingRecommendationAction = "keep";
+  if (configuredAppNapCount === null) {
+    action = "set";
+  } else if (recommendedNapCount > configuredAppNapCount) {
+    action = "raise";
+  } else if (recommendedNapCount < configuredAppNapCount) {
+    action = "lower";
+  }
+
+  let recent7Avg: number | null = null;
+  let prior7Avg: number | null = null;
+  let trendDelta: number | null = null;
+  if (fullDays.length >= 10) {
+    const r7 = fullDays.slice(-7);
+    const p7 = fullDays.slice(Math.max(0, fullDays.length - 14), fullDays.length - 7);
+    if (p7.length >= 3) {
+      recent7Avg = round1(r7.reduce((s, x) => s + x.consolidated_count, 0) / r7.length);
+      prior7Avg = round1(p7.reduce((s, x) => s + x.consolidated_count, 0) / p7.length);
+      trendDelta = round1(recent7Avg - prior7Avg);
+    }
+  }
+
+  let totalMergedFragments = 0;
+  let totalDroppedMicro = 0;
+  let totalDroppedBedtime = 0;
+  for (const d of fullDays) {
+    totalMergedFragments += d.merged_fragments;
+    totalDroppedMicro += d.dropped_micro;
+    totalDroppedBedtime += d.dropped_bedtime;
+  }
+
+  const recentCleanupExamples = [...fullDays]
+    .reverse()
+    .filter((d) => d.merged_fragments + d.dropped_micro + d.dropped_bedtime > 0)
+    .slice(0, 6);
+
+  return {
+    rules: { ...rules },
+    configured_app_nap_count: configuredAppNapCount,
+    recommended_nap_count: recommendedNapCount,
+    action,
+    day_start_hour: dayStartHour,
+    day_end_hour: dayEndHour,
+    last_date: lastDate,
+    last_date_is_partial: lastDateIsPartial,
+    window_days: windowDays,
+    consolidated_avg: consolidatedAvg,
+    consolidated_median: consolidatedMedian,
+    consolidated_mode: consolidatedMode,
+    consolidated_p25: consolidatedP25,
+    consolidated_p75: consolidatedP75,
+    raw_avg: rawAvg,
+    total_merged_fragments: totalMergedFragments,
+    total_dropped_micro: totalDroppedMicro,
+    total_dropped_bedtime: totalDroppedBedtime,
+    recent7_avg: recent7Avg,
+    prior7_avg: prior7Avg,
+    trend_delta: trendDelta,
+    distribution,
+    daily: consolidatedDaily,
+    recent_cleanup_examples: recentCleanupExamples,
+  };
 }
 
 function overlapMinutes(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
@@ -322,12 +617,21 @@ export function computeAnalyticsFromDb(
   dbFileName: string,
   tzName = getDefaultTimeZone()
 ): AnalyticsResult {
+  const babyCols = queryObjects<{ name: string }>(db, "PRAGMA table_info(babies)").map((c) => c.name);
+  const hasNapPredCol = babyCols.includes("sleep_prediction_nap_count");
+
   const babyRows = queryObjects<{
     name: string;
     gender: string;
     birthday: number;
     daytime_range: string;
-  }>(db, "SELECT name, gender, birthday, daytime_range FROM babies LIMIT 1");
+    sleep_prediction_nap_count?: number | null;
+  }>(
+    db,
+    hasNapPredCol
+      ? "SELECT name, gender, birthday, daytime_range, sleep_prediction_nap_count FROM babies LIMIT 1"
+      : "SELECT name, gender, birthday, daytime_range FROM babies LIMIT 1"
+  );
 
   if (!babyRows.length) {
     throw new Error("No baby record found in database.");
@@ -339,6 +643,8 @@ export function computeAnalyticsFromDb(
   const birthdayMs = Number(baby.birthday);
   const birthDate = getLocalParts(birthdayMs, tzName).dateStr;
   const daytimeRange = String(baby.daytime_range || "08:00-21:30");
+  const rawPredNaps = hasNapPredCol ? Number(baby.sleep_prediction_nap_count) : NaN;
+  const configuredAppNapCount = Number.isFinite(rawPredNaps) && rawPredNaps > 0 ? Math.round(rawPredNaps) : null;
   const dayWin = parseDaytimeRange(daytimeRange);
 
   const daTypesRows = queryObjects<{
@@ -417,6 +723,7 @@ export function computeAnalyticsFromDb(
   const sleepTotalMin = new Map<string, number>();
   const sleepNapCount = new Map<string, number>();
   const sleepNapDurs = new Map<string, number[]>();
+  const sleepDaytimeEpisodes = new Map<string, DaytimeSleepEpisode[]>();
   const sleepLongestByDate = new Map<string, number>();
   const sleepIntervals: Array<[number, number]> = [];
 
@@ -454,6 +761,14 @@ export function computeAnalyticsFromDb(
   const exerciseByGroup = new Map<string, number>();
   const exerciseWeekly = new Map<number, Map<string, number>>();
   const actogramEvents = new Map<string, ActogramEvent[]>();
+
+  const dayFeedsCount = new Map<string, number>();
+  const nightFeedsCount = new Map<string, number>();
+  const dayBfMin = new Map<string, number>();
+  const nightBfMin = new Map<string, number>();
+  const dayBottleMl = new Map<string, number>();
+  const nightBottleMl = new Map<string, number>();
+  const rawBottleAttempts: Array<Omit<BottleAttempt, "rolling5_ml">> = [];
 
   const earlyCutoff = addCalendarDays(firstDate, 13);
   const recentCutoff = addCalendarDays(lastDate, -13);
@@ -508,6 +823,7 @@ export function computeAnalyticsFromDb(
   const symptoms: AnalyticsResult["milestones_and_health"]["symptoms"] = [];
 
   let longestSleepEver = { dur_min: 0, date: "", start_iso: "", end_iso: "" };
+  let lastDateMaxHour = -1;
 
   for (const a of actions) {
     const atype = String(a.type);
@@ -515,6 +831,15 @@ export function computeAnalyticsFromDb(
     const endMs = Number(a.end_millis) || 0;
     const lp = getLocalParts(startMs, tzName);
     const dStr = lp.dateStr;
+    if (dStr === lastDate) {
+      lastDateMaxHour = Math.max(lastDateMaxHour, lp.hour + lp.minute / 60);
+    }
+    if (endMs > startMs) {
+      const endActionLp = getLocalParts(endMs, tzName);
+      if (endActionLp.dateStr === lastDate) {
+        lastDateMaxHour = Math.max(lastDateMaxHour, endActionLp.hour + endActionLp.minute / 60);
+      }
+    }
     const weekIdx = Math.max(0, Math.floor(diffCalendarDays(firstDate, dStr) / 7));
     const grpTitle = groups.get(String(a.group_uid || "")) || "";
     const notes = String(a.notes || "").trim();
@@ -573,6 +898,18 @@ export function computeAnalyticsFromDb(
           const list = sleepNapDurs.get(dStr);
           if (list) list.push(stretchMin);
           else sleepNapDurs.set(dStr, [stretchMin]);
+          const startHourDec = lp.hour + lp.minute / 60;
+          const endHourDec = startHourDec + stretchMin / 60;
+          const ep: DaytimeSleepEpisode = {
+            start_ms: startMs,
+            end_ms: effEndMs,
+            start_h: round4(startHourDec),
+            end_h: round4(endHourDec),
+            dur_min: round1(stretchMin),
+          };
+          const epList = sleepDaytimeEpisodes.get(dStr);
+          if (epList) epList.push(ep);
+          else sleepDaytimeEpisodes.set(dStr, [ep]);
         }
 
         for (const seg of splitIntervalByLocalDay(startMs, effEndMs, tzName)) {
@@ -605,6 +942,13 @@ export function computeAnalyticsFromDb(
       incMap(bfLeftMin, dStr, lMin);
       incMap(bfRightMin, dStr, rMin);
       incMap(bfTotalMin, dStr, totMin);
+      if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) {
+        incMap(dayFeedsCount, dStr, 1);
+        incMap(dayBfMin, dStr, totMin);
+      } else {
+        incMap(nightFeedsCount, dStr, 1);
+        incMap(nightBfMin, dStr, totMin);
+      }
       feedTimestamps.push(startMs);
       bfSessions.push({ date: dStr, dur_min: totMin, side: String(a.side || "") });
 
@@ -629,6 +973,35 @@ export function computeAnalyticsFromDb(
       if (grpTitle === "Breast milk") incMap(bottleBmMl, dStr, vol);
       else if (grpTitle === "Formula") incMap(bottleFormulaMl, dStr, vol);
       else incMap(bottleOtherMl, dStr, vol);
+
+      if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) {
+        incMap(dayFeedsCount, dStr, 1);
+        incMap(dayBottleMl, dStr, vol);
+      } else {
+        incMap(nightFeedsCount, dStr, 1);
+        incMap(nightBottleMl, dStr, vol);
+      }
+
+      const period: BottleTimeOfDayPeriod =
+        lp.hour >= 8 && lp.hour < 12
+          ? "morning"
+          : lp.hour >= 12 && lp.hour < 17
+          ? "afternoon"
+          : lp.hour >= 17 && lp.hour < 21
+          ? "evening"
+          : "night";
+      const tier: BottleUptakeTier =
+        vol <= 10 ? "taste" : vol < 30 ? "partial" : vol < 60 ? "good" : "full";
+      rawBottleAttempts.push({
+        date: dStr,
+        time: lp.timeStr,
+        hour: lp.hour,
+        period,
+        volume_ml: round1(vol),
+        milk_type: grpTitle || "Bottle",
+        tier,
+        notes,
+      });
 
       feedTimestamps.push(startMs);
       circadianFeed.all[lp.hour] += 1;
@@ -756,9 +1129,12 @@ export function computeAnalyticsFromDb(
   const sleepDaily: SleepDaily[] = dateStrs.map((dStr, idx) => {
     const tot = sleepTotalMin.get(dStr) || 0;
     let winSum = 0;
+    let napWinSum = 0;
     let winCnt = 0;
     for (let j = Math.max(0, idx - 6); j <= idx; j++) {
-      winSum += sleepTotalMin.get(dateStrs[j]) || 0;
+      const dj = dateStrs[j];
+      winSum += sleepTotalMin.get(dj) || 0;
+      napWinSum += sleepNapCount.get(dj) || 0;
       winCnt += 1;
     }
     const naps = sleepNapDurs.get(dStr) || [];
@@ -771,9 +1147,27 @@ export function computeAnalyticsFromDb(
       night_min: round1(sleepNightMin.get(dStr) || 0),
       rolling7_total_min: round1(winSum / winCnt),
       nap_count: sleepNapCount.get(dStr) || 0,
+      rolling7_nap_count: round1(napWinSum / winCnt),
       avg_nap_min: round1(avgNap),
       longest_stretch_min: round1(sleepLongestByDate.get(dStr) || 0),
+      daytime_sleeps: [...(sleepDaytimeEpisodes.get(dStr) || [])].sort(
+        (a, b) => a.start_ms - b.start_ms
+      ),
     };
+  });
+
+  // App Nap Count Setting Advisor (accounting for split/clustered naps & micro-naps)
+  const dayStartHour = round2(dayWin.startH + dayWin.startM / 60);
+  const dayEndHour = round2(dayWin.endH + dayWin.endM / 60);
+  const effLastHour = lastDateMaxHour >= 0 ? lastDateMaxHour : dayStartHour;
+  const lastDateIsPartial = effLastHour < dayEndHour - 0.5;
+  const napAdvisor = buildNapSettingAdvisor(sleepDaily, {
+    configuredAppNapCount,
+    dayStartHour,
+    dayEndHour,
+    lastDate,
+    lastDateIsPartial,
+    rules: DEFAULT_NAP_CONSOLIDATION_RULES,
   });
 
   // Wake windows & weekly sleep
@@ -858,6 +1252,87 @@ export function computeAnalyticsFromDb(
       median_h: gaps.length ? round2(median(gaps)) : 0,
       avg_h: gaps.length ? round2(gaps.reduce((s, x) => s + x, 0) / gaps.length) : 0,
       count: gaps.length,
+    });
+  }
+
+  // Day vs Night feeding daily & weekly
+  const dayNightDaily: DayNightFeedDaily[] = dateStrs.map((dStr, idx) => {
+    const dFeeds = dayFeedsCount.get(dStr) || 0;
+    const nFeeds = nightFeedsCount.get(dStr) || 0;
+    const totFeeds = dFeeds + nFeeds;
+    const share = totFeeds > 0 ? (dFeeds / totFeeds) * 100 : 0;
+
+    let winDay = 0;
+    let winTot = 0;
+    let winDayMin = 0;
+    let winTotMin = 0;
+    for (let j = Math.max(0, idx - 6); j <= idx; j++) {
+      const dj = dateStrs[j];
+      const df = dayFeedsCount.get(dj) || 0;
+      const nf = nightFeedsCount.get(dj) || 0;
+      winDay += df;
+      winTot += df + nf;
+      const dm = dayBfMin.get(dj) || 0;
+      const nm = nightBfMin.get(dj) || 0;
+      winDayMin += dm;
+      winTotMin += dm + nm;
+    }
+
+    return {
+      date: dStr,
+      day_num: idx + 1,
+      day_feeds: dFeeds,
+      night_feeds: nFeeds,
+      day_bf_min: round1(dayBfMin.get(dStr) || 0),
+      night_bf_min: round1(nightBfMin.get(dStr) || 0),
+      day_bottle_ml: round1(dayBottleMl.get(dStr) || 0),
+      night_bottle_ml: round1(nightBottleMl.get(dStr) || 0),
+      day_share_pct: round1(share),
+      rolling7_day_share_pct: winTot > 0 ? round1((winDay / winTot) * 100) : 0,
+      rolling7_day_bf_share_pct: winTotMin > 0 ? round1((winDayMin / winTotMin) * 100) : 0,
+    };
+  });
+
+  const bottleAttempts: BottleAttempt[] = rawBottleAttempts.map((b, idx) => {
+    const winStart = Math.max(0, idx - 4);
+    const slice = rawBottleAttempts.slice(winStart, idx + 1);
+    const avg5 = slice.reduce((s, x) => s + x.volume_ml, 0) / slice.length;
+    return {
+      ...b,
+      rolling5_ml: round1(avg5),
+    };
+  });
+
+  const dayNightWeekly: DayNightFeedWeekly[] = [];
+  for (let w = 0; w < numWeeks; w++) {
+    const chunk = dayNightDaily.slice(w * 7, (w + 1) * 7);
+    const fChunk = feedingDaily.slice(w * 7, (w + 1) * 7);
+    const dFeeds = chunk.reduce((s, r) => s + r.day_feeds, 0);
+    const nFeeds = chunk.reduce((s, r) => s + r.night_feeds, 0);
+    const totFeeds = dFeeds + nFeeds;
+    const dMin = chunk.reduce((s, r) => s + r.day_bf_min, 0);
+    const nMin = chunk.reduce((s, r) => s + r.night_bf_min, 0);
+    const bCount = fChunk.reduce((s, r) => s + r.bottle_count, 0);
+    const bMl = fChunk.reduce(
+      (s, r) => s + r.bottle_bm_ml + r.bottle_formula_ml + r.bottle_other_ml,
+      0
+    );
+    const daysInW = Math.max(1, chunk.length);
+    dayNightWeekly.push({
+      week: w + 1,
+      label: `W${w + 1}`,
+      start_date: chunk[0].date,
+      end_date: chunk[chunk.length - 1].date,
+      day_feeds: dFeeds,
+      night_feeds: nFeeds,
+      day_feeds_per_day: round1(dFeeds / daysInW),
+      night_feeds_per_day: round1(nFeeds / daysInW),
+      day_share_pct: totFeeds > 0 ? round1((dFeeds / totFeeds) * 100) : 0,
+      day_bf_min_per_day: round1(dMin / daysInW),
+      night_bf_min_per_day: round1(nMin / daysInW),
+      day_bf_share_pct: dMin + nMin > 0 ? round1((dMin / (dMin + nMin)) * 100) : 0,
+      bottle_count: bCount,
+      bottle_avg_ml: bCount > 0 ? round1(bMl / bCount) : 0,
     });
   }
 
@@ -1240,6 +1715,7 @@ export function computeAnalyticsFromDb(
       first_date: firstDate,
       last_date: lastDate,
       daytime_range: daytimeRange,
+      sleep_prediction_nap_count: configuredAppNapCount,
       timezone: tzName,
       db_file: dbFileName,
       generated_at: new Date().toISOString(),
@@ -1256,6 +1732,7 @@ export function computeAnalyticsFromDb(
     sleep: {
       daily: sleepDaily,
       weekly: sleepWeekly,
+      nap_advisor: napAdvisor,
     },
     feeding: {
       daily: feedingDaily,
@@ -1263,6 +1740,9 @@ export function computeAnalyticsFromDb(
       efficiency_comparison: efficiencyComparison,
       bf_sessions: bfSessionPoints,
       intervals_by_week: intervalsByWeek,
+      day_night_daily: dayNightDaily,
+      day_night_weekly: dayNightWeekly,
+      bottle_attempts: bottleAttempts,
     },
     growth: {
       weight: weightPts,

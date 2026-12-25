@@ -1,26 +1,74 @@
 import fs from "node:fs";
 import path from "node:path";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 
-function localDbPlugin(): Plugin {
+function localDbPlugin(backupDir: string): Plugin {
   const dataDir = path.resolve(__dirname, "data");
 
+  function sortNewestDbFiles(dir: string): Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> {
+    if (!dir || !fs.existsSync(dir)) return [];
+    const entries: Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> = [];
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".db")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile()) {
+          entries.push({ name, fullPath, mtimeMs: st.mtimeMs, size: st.size });
+        }
+      } catch {
+        // Ignore transient unreadable files
+      }
+    }
+    return entries.sort((a, b) => {
+      if (Math.abs(b.mtimeMs - a.mtimeMs) > 1000) return b.mtimeMs - a.mtimeMs;
+      return b.name.localeCompare(a.name);
+    });
+  }
+
+  function syncLatestFromBackupDir(): string | null {
+    if (!backupDir) return null;
+    try {
+      const candidates = sortNewestDbFiles(backupDir);
+      if (!candidates.length) return null;
+      const newest = candidates[0];
+      fs.mkdirSync(dataDir, { recursive: true });
+      const destPath = path.join(dataDir, newest.name);
+      let needsCopy = true;
+      if (fs.existsSync(destPath)) {
+        const destStat = fs.statSync(destPath);
+        if (destStat.size === newest.size && Math.abs(destStat.mtimeMs - newest.mtimeMs) <= 1000) {
+          needsCopy = false;
+        }
+      }
+      if (needsCopy) {
+        const tmpPath = path.join(dataDir, `${newest.name}.tmp`);
+        fs.copyFileSync(newest.fullPath, tmpPath);
+        const srcStat = fs.statSync(newest.fullPath);
+        fs.utimesSync(tmpPath, srcStat.atime, srcStat.mtime);
+        fs.renameSync(tmpPath, destPath);
+      }
+      return newest.name;
+    } catch {
+      // Offline / unmounted backup folder — fall back to local data/
+      return null;
+    }
+  }
+
   function listDbFiles(): string[] {
-    if (!fs.existsSync(dataDir)) return [];
-    return fs
-      .readdirSync(dataDir)
-      .filter((f) => f.endsWith(".db"))
-      .sort()
-      .reverse();
+    return sortNewestDbFiles(dataDir).map((f) => f.name);
   }
 
   return {
     name: "babydaybook-local-db",
     configureServer(server) {
+      syncLatestFromBackupDir();
+
       server.middlewares.use((req, res, next) => {
         const url = (req.url || "").split("?", 1)[0];
 
         if (url === "/dev-db/list") {
+          syncLatestFromBackupDir();
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           res.end(JSON.stringify({ files: listDbFiles() }));
@@ -28,6 +76,9 @@ function localDbPlugin(): Plugin {
         }
 
         if (url === "/dev-db/latest" || url.startsWith("/dev-db/file/")) {
+          if (url === "/dev-db/latest") {
+            syncLatestFromBackupDir();
+          }
           const files = listDbFiles();
           const requested =
             url === "/dev-db/latest"
@@ -57,13 +108,17 @@ function localDbPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
-  base: "./",
-  plugins: [localDbPlugin()],
-  optimizeDeps: {
-    include: ["sql.js"],
-  },
-  server: {
-    port: 5173,
-  },
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), "");
+  const backupDir = (env.BABYDAYBOOK_BACKUP_DIR || process.env.BABYDAYBOOK_BACKUP_DIR || "").trim();
+  return {
+    base: "./",
+    plugins: [localDbPlugin(backupDir)],
+    optimizeDeps: {
+      include: ["sql.js"],
+    },
+    server: {
+      port: 5173,
+    },
+  };
 });

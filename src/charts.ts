@@ -6,9 +6,12 @@ import {
 } from "./growthStandards";
 import type {
   ActogramDay,
+  BottleAttempt,
+  ConsolidatedNapDay,
   FeedIntervalWeek,
   GrowthMetricKey,
   GrowthPoint,
+  NapCountBucket,
   SleepDaily,
   WeightGainInterval,
 } from "./types";
@@ -1002,5 +1005,382 @@ export function renderExerciseChart(
     ctx.fillStyle = cssVar("--muted");
     ctx.textAlign = "left";
     ctx.fillText(String(it.count), pad.left + bw + 8, y + bh * 0.72);
+  });
+}
+
+export function renderBottleUptakeChart(canvasId: string, attempts: BottleAttempt[]): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+
+  if (!attempts.length) {
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No bottle attempts in selected date range", w / 2, h / 2);
+    attachHover(canvas, () => null);
+    return;
+  }
+
+  const pad = { left: 48, right: 20, top: 22, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+  const maxMl = Math.max(70, ...attempts.map((a) => a.volume_ml)) * 1.12;
+  const yOf = (ml: number) => pad.top + plotH - (ml / maxMl) * plotH;
+
+  // Grid & Y labels
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxMl / 4) * i;
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${Math.round(v)} mL`, pad.left - 6, y + 4);
+  }
+
+  // Reference thresholds: 30 mL (Good uptake) & 60 mL (Full feed)
+  const drawThreshold = (ml: number, label: string, color: string) => {
+    if (ml > maxMl) return;
+    const y = yOf(ml);
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = color;
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(label, pad.left + 6, y - 4);
+  };
+  drawThreshold(30, "30 mL (Good uptake)", "rgba(30, 136, 229, 0.7)");
+  drawThreshold(60, "60 mL (Full feed)", "rgba(47, 111, 94, 0.7)");
+
+  const tierColors: Record<BottleAttempt["tier"], string> = {
+    taste: "#94a3b8",
+    partial: "#64B5F6",
+    good: "#1E88E5",
+    full: "#2F6F5E",
+  };
+  const tierLabels: Record<BottleAttempt["tier"], string> = {
+    taste: "Taste / refused (≤10 mL)",
+    partial: "Partial (11–29 mL)",
+    good: "Good uptake (30–59 mL)",
+    full: "Full feed (≥60 mL)",
+  };
+
+  const slotW = plotW / attempts.length;
+  const xAt = (idx: number) =>
+    attempts.length === 1
+      ? pad.left + plotW / 2
+      : pad.left + idx * slotW + slotW / 2;
+
+  // Lollipop stems & dots
+  const baseY = yOf(0);
+  const labelEvery = Math.max(1, Math.ceil(attempts.length / 8));
+  attempts.forEach((a, idx) => {
+    const x = xAt(idx);
+    const y = yOf(a.volume_ml);
+    const col = tierColors[a.tier];
+
+    ctx.strokeStyle = col;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = Math.min(3, Math.max(1.2, slotW * 0.28));
+    ctx.beginPath();
+    ctx.moveTo(x, baseY);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(x, y, attempts.length > 50 ? 2.8 : 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (idx % labelEvery === 0 || idx === attempts.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(a.date.slice(5), x, pad.top + plotH + 17);
+    }
+  });
+
+  // 5-attempt rolling average line
+  if (attempts.length >= 2) {
+    ctx.strokeStyle = "#D97706";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    attempts.forEach((a, idx) => {
+      const x = xAt(idx);
+      const y = yOf(a.rolling5_ml);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(attempts.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const a = attempts[idx];
+    return `<strong>${a.date} · ${a.time} (${escapeHtml(a.period)})</strong>
+      <div>${a.volume_ml} mL (${escapeHtml(a.milk_type)})</div>
+      <div>${escapeHtml(tierLabels[a.tier])}</div>
+      <div>5-attempt avg: ${a.rolling5_ml} mL</div>
+      ${a.notes ? `<div style="opacity:.8">${escapeHtml(a.notes)}</div>` : ""}`;
+  });
+}
+
+export function renderNapSettingDistChart(
+  canvasId: string,
+  buckets: NapCountBucket[],
+  configuredCount: number | null,
+  recommendedCount: number
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+
+  if (!buckets.length) {
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No daytime nap history available", w / 2, h / 2);
+    attachHover(canvas, () => null);
+    return;
+  }
+
+  const counts = buckets.map((b) => b.nap_count);
+  let minN = Math.min(...counts, recommendedCount);
+  let maxN = Math.max(...counts, recommendedCount);
+  if (configuredCount !== null && configuredCount >= minN - 1 && configuredCount <= maxN + 1) {
+    minN = Math.min(minN, configuredCount);
+    maxN = Math.max(maxN, configuredCount);
+  }
+
+  const bucketMap = new Map<number, NapCountBucket>();
+  for (const b of buckets) {
+    bucketMap.set(b.nap_count, b);
+  }
+  const displayBuckets: NapCountBucket[] = [];
+  for (let n = minN; n <= maxN; n++) {
+    displayBuckets.push(bucketMap.get(n) || { nap_count: n, probability: 0, days: 0 });
+  }
+  const totalDays = buckets.reduce((s, b) => s + (b.days || 0), 0);
+
+  const pad = { left: 44, right: 16, top: 26, bottom: 38 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const maxPctRaw = Math.max(20, ...displayBuckets.map((b) => b.probability * 100));
+  const maxPct = Math.min(100, Math.ceil(maxPctRaw / 10) * 10);
+  const yOf = (pct: number) => pad.top + plotH - (pct / maxPct) * plotH;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  const ticks = 4;
+  for (let i = 0; i <= ticks; i++) {
+    const v = (maxPct / ticks) * i;
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${Math.round(v)}%`, pad.left - 6, y + 4);
+  }
+
+  const slotW = plotW / displayBuckets.length;
+  const barW = Math.min(54, Math.max(16, slotW * 0.58));
+
+  displayBuckets.forEach((b, idx) => {
+    const pct = b.probability * 100;
+    const cx = pad.left + idx * slotW + slotW / 2;
+    const x = cx - barW / 2;
+    const y = yOf(pct);
+    const barH = pad.top + plotH - y;
+    const isRec = b.nap_count === recommendedCount;
+    const isApp = configuredCount !== null && b.nap_count === configuredCount;
+
+    ctx.fillStyle = isRec ? "#2E9E6B" : "rgba(117, 183, 83, 0.42)";
+    if (barH > 0) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, barW, barH, [6, 6, 0, 0]);
+      ctx.fill();
+    }
+
+    if (isApp) {
+      ctx.save();
+      ctx.strokeStyle = "#D97706";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 2]);
+      ctx.strokeRect(x - 1, Math.min(y, pad.top + plotH - 4), barW + 2, Math.max(4, barH));
+      ctx.restore();
+    }
+
+    ctx.fillStyle = isRec ? cssVar("--text") : cssVar("--muted");
+    ctx.font = isRec ? "bold 11.5px sans-serif" : "11px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`${Math.round(pct)}%`, cx, Math.max(pad.top + 10, y - 6));
+    ctx.fillText(`${b.nap_count}`, cx, pad.top + plotH + 15);
+
+    if (isApp) {
+      ctx.fillStyle = "#D97706";
+      ctx.font = "bold 9.5px sans-serif";
+      ctx.fillText(`App: ${configuredCount}`, cx, pad.top + plotH + 28);
+    }
+  });
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(displayBuckets.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const b = displayBuckets[idx];
+    const tags: string[] = [];
+    if (b.nap_count === recommendedCount) tags.push("Recommended setting");
+    if (configuredCount !== null && b.nap_count === configuredCount) tags.push("Current Baby Daybook setting");
+    const dayStr = totalDays > 0 ? ` (${b.days || 0} of ${totalDays} full days)` : "";
+    return `<strong>${b.nap_count} consolidated naps</strong>
+      <div>Share: ${(b.probability * 100).toFixed(1)}%${dayStr}</div>
+      ${tags.length ? `<div style="opacity:.85">${tags.join(" · ")}</div>` : ""}`;
+  });
+}
+
+export function renderNapCountTrendChart(
+  canvasId: string,
+  rows: ConsolidatedNapDay[],
+  configuredCount: number | null,
+  recommendedCount: number
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+
+  if (!rows.length) {
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No daytime nap data in selected range", w / 2, h / 2);
+    attachHover(canvas, () => null);
+    return;
+  }
+
+  const pad = { left: 38, right: 16, top: 24, bottom: 32 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const maxNaps = Math.max(
+    6,
+    configuredCount || 0,
+    recommendedCount || 0,
+    ...rows.map((r) => Math.max(r.consolidated_count, r.raw_count)),
+    ...rows.map((r) => r.rolling7_consolidated)
+  );
+  const maxY = Math.ceil(maxNaps + 1);
+  const yOf = (val: number) => pad.top + plotH - (val / maxY) * plotH;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  const stepY = maxY <= 8 ? 2 : Math.ceil(maxY / 4);
+  for (let v = 0; v <= maxY; v += stepY) {
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${v}`, pad.left - 6, y + 4);
+  }
+
+  const slotW = plotW / rows.length;
+  const barW = Math.max(2, slotW * 0.65);
+  const labelEvery = Math.max(1, Math.ceil(rows.length / 7));
+
+  rows.forEach((r, idx) => {
+    const x = pad.left + idx * slotW + (slotW - barW) / 2;
+    const cx = x + barW / 2;
+    const yCons = yOf(r.consolidated_count);
+    const barH = pad.top + plotH - yCons;
+    if (barH > 0) {
+      ctx.fillStyle = "rgba(46, 158, 107, 0.42)";
+      ctx.fillRect(x, yCons, barW, barH);
+    }
+
+    // Raw count dot + faint stem whenever raw differs from consolidated
+    if (r.raw_count > r.consolidated_count) {
+      const yRaw = yOf(r.raw_count);
+      ctx.save();
+      ctx.strokeStyle = "rgba(100, 116, 139, 0.45)";
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(cx, yCons);
+      ctx.lineTo(cx, yRaw);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = "#64748B";
+      ctx.beginPath();
+      ctx.arc(cx, yRaw, Math.min(3.2, Math.max(2, slotW * 0.18)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (idx % labelEvery === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(r.date.slice(5), cx, pad.top + plotH + 17);
+    }
+  });
+
+  // Current Baby Daybook app setting reference line
+  if (configuredCount !== null && configuredCount <= maxY) {
+    const yApp = yOf(configuredCount);
+    ctx.save();
+    ctx.strokeStyle = "#64748B";
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, yApp);
+    ctx.lineTo(pad.left + plotW, yApp);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = "#64748B";
+    ctx.font = "10.5px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(`App setting (${configuredCount})`, pad.left + plotW - 4, yApp - 5);
+  }
+
+  // 7-day rolling average line (consolidated)
+  ctx.strokeStyle = "#D97706";
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  rows.forEach((r, idx) => {
+    const x = pad.left + idx * slotW + slotW / 2;
+    const y = yOf(r.rolling7_consolidated);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const r = rows[idx];
+    const diffParts: string[] = [];
+    if (r.merged_fragments) diffParts.push(`${r.merged_fragments} merged`);
+    if (r.dropped_micro) diffParts.push(`${r.dropped_micro} micro`);
+    if (r.dropped_bedtime) diffParts.push(`${r.dropped_bedtime} bedtime`);
+    return `<strong>${r.date}</strong>
+      <div>Consolidated naps: ${r.consolidated_count}</div>
+      <div>Raw logged sleeps: ${r.raw_count}${diffParts.length ? ` (${diffParts.join(", ")})` : ""}</div>
+      <div>7-day consolidated avg: ${r.rolling7_consolidated.toFixed(1)} naps/day</div>`;
   });
 }

@@ -12,6 +12,7 @@ export interface BabyMeta {
   first_date: string;
   last_date: string;
   daytime_range: string;
+  sleep_prediction_nap_count: number | null;
   timezone: string;
   db_file: string;
   generated_at: string;
@@ -80,6 +81,14 @@ export interface CircadianProfile {
   recent: CircadianHour[];
 }
 
+export interface DaytimeSleepEpisode {
+  start_ms: number;
+  end_ms: number;
+  start_h: number;
+  end_h: number;
+  dur_min: number;
+}
+
 export interface SleepDaily {
   date: string;
   day_num: number;
@@ -88,8 +97,62 @@ export interface SleepDaily {
   night_min: number;
   rolling7_total_min: number;
   nap_count: number;
+  rolling7_nap_count: number;
   avg_nap_min: number;
   longest_stretch_min: number;
+  daytime_sleeps: DaytimeSleepEpisode[];
+}
+
+export interface NapCountBucket {
+  nap_count: number;
+  probability: number;
+  days?: number;
+}
+
+export interface NapConsolidationRules {
+  merge_gap_min: number;
+  min_nap_min: number;
+  exclude_bedtime_onset: boolean;
+}
+
+export interface ConsolidatedNapDay {
+  date: string;
+  raw_count: number;
+  consolidated_count: number;
+  rolling7_consolidated: number;
+  merged_fragments: number;
+  dropped_micro: number;
+  dropped_bedtime: number;
+  notes: string[];
+}
+
+export type NapSettingRecommendationAction = "keep" | "raise" | "lower" | "set";
+
+export interface NapSettingAdvisorData {
+  rules: NapConsolidationRules;
+  configured_app_nap_count: number | null;
+  recommended_nap_count: number;
+  action: NapSettingRecommendationAction;
+  day_start_hour: number;
+  day_end_hour: number;
+  last_date: string;
+  last_date_is_partial: boolean;
+  window_days: number;
+  consolidated_avg: number;
+  consolidated_median: number;
+  consolidated_mode: number;
+  consolidated_p25: number;
+  consolidated_p75: number;
+  raw_avg: number;
+  total_merged_fragments: number;
+  total_dropped_micro: number;
+  total_dropped_bedtime: number;
+  recent7_avg: number | null;
+  prior7_avg: number | null;
+  trend_delta: number | null;
+  distribution: NapCountBucket[];
+  daily: ConsolidatedNapDay[];
+  recent_cleanup_examples: ConsolidatedNapDay[];
 }
 
 export interface SleepWeekly {
@@ -159,6 +222,52 @@ export interface FeedIntervalWeek {
   median_h: number;
   avg_h: number;
   count: number;
+}
+
+export interface DayNightFeedDaily {
+  date: string;
+  day_num: number;
+  day_feeds: number;
+  night_feeds: number;
+  day_bf_min: number;
+  night_bf_min: number;
+  day_bottle_ml: number;
+  night_bottle_ml: number;
+  day_share_pct: number;
+  rolling7_day_share_pct: number;
+  rolling7_day_bf_share_pct: number;
+}
+
+export interface DayNightFeedWeekly {
+  week: number;
+  label: string;
+  start_date: string;
+  end_date: string;
+  day_feeds: number;
+  night_feeds: number;
+  day_feeds_per_day: number;
+  night_feeds_per_day: number;
+  day_share_pct: number;
+  day_bf_min_per_day: number;
+  night_bf_min_per_day: number;
+  day_bf_share_pct: number;
+  bottle_count: number;
+  bottle_avg_ml: number;
+}
+
+export type BottleTimeOfDayPeriod = "morning" | "afternoon" | "evening" | "night";
+export type BottleUptakeTier = "taste" | "partial" | "good" | "full";
+
+export interface BottleAttempt {
+  date: string;
+  time: string;
+  hour: number;
+  period: BottleTimeOfDayPeriod;
+  volume_ml: number;
+  milk_type: string;
+  tier: BottleUptakeTier;
+  rolling5_ml: number;
+  notes: string;
 }
 
 export type WeightSource = "health_visitor" | "clinical" | "home" | "uncertain";
@@ -319,6 +428,7 @@ export interface AnalyticsResult {
   sleep: {
     daily: SleepDaily[];
     weekly: SleepWeekly[];
+    nap_advisor: NapSettingAdvisorData;
   };
   feeding: {
     daily: FeedingDaily[];
@@ -326,6 +436,9 @@ export interface AnalyticsResult {
     efficiency_comparison: FeedingEfficiencyComparison;
     bf_sessions: FeedingSessionPoint[];
     intervals_by_week: FeedIntervalWeek[];
+    day_night_daily: DayNightFeedDaily[];
+    day_night_weekly: DayNightFeedWeekly[];
+    bottle_attempts: BottleAttempt[];
   };
   growth: GrowthSection;
   milestones_and_health: MilestonesAndHealth;

@@ -24,6 +24,9 @@
           📂 Open .db
         </label>
         <input id="dbFileInput" type="file" accept=".db,.sqlite,.sqlite3" hidden />
+        <button type="button" class="ghost-btn" id="refreshDevDbBtn" title="Pull the newest .db backup from your configured backup folder" hidden>
+          🔄 Refresh Data
+        </button>
 
         <div class="segmented" id="rangeSelector" role="group" aria-label="Date range">
           <button type="button" class="seg-btn active" data-range="all">All Time</button>
@@ -106,6 +109,83 @@
 
         <!-- TAB 2: SLEEP -->
         <section class="tab-panel" id="panel-sleep">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>App Nap Count Setting Advisor</h2>
+                <p class="card-desc">Recommends what to set Baby Daybook's <em>Nap count</em> to — merging split naps close together, filtering micro-dozes, and excluding early bedtimes.</p>
+              </div>
+            </div>
+
+            <div class="nap-banner" id="napSettingBanner"></div>
+            <div class="nap-kpi-grid" id="napPredictorKpis"></div>
+
+            <div class="nap-controls">
+              <label class="nap-control-field">
+                <span>Merge gap &le;</span>
+                <select id="napMergeGap" class="select-control">
+                  <option value="0">0 min (Raw / No merge)</option>
+                  <option value="15">15 min</option>
+                  <option value="20" selected>20 min (Smart default)</option>
+                  <option value="30">30 min</option>
+                  <option value="45">45 min</option>
+                </select>
+              </label>
+              <label class="nap-control-field">
+                <span>Min nap length</span>
+                <select id="napMinDur" class="select-control">
+                  <option value="0">0 min (All)</option>
+                  <option value="10">10 min</option>
+                  <option value="15" selected>15 min (Smart default)</option>
+                  <option value="20">20 min</option>
+                </select>
+              </label>
+              <label class="nap-checkbox-label">
+                <input type="checkbox" id="napExclBedtime" checked />
+                <span>Exclude bedtime onset (&ge;21:00)</span>
+              </label>
+              <div class="nap-preset-group">
+                <button type="button" id="napPresetSmart" class="nap-preset-btn active">Smart Defaults (20m / 15m)</button>
+                <button type="button" id="napPresetRaw" class="nap-preset-btn">Raw Logged (No Merge)</button>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-top: 14px">
+              <div>
+                <div class="card-header" style="margin-bottom: 8px">
+                  <div>
+                    <h3>Consolidated Nap Count Distribution</h3>
+                    <p class="card-desc">Share of full days in the selected date range; green = recommended setting, orange outline = current app setting.</p>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="napProbCanvas"></canvas>
+                </div>
+              </div>
+              <div>
+                <div class="card-header" style="margin-bottom: 8px">
+                  <div>
+                    <h3>Daily Consolidated vs Raw Nap Count</h3>
+                    <p class="card-desc">Green bars = consolidated naps, slate dots = raw logged sleeps, amber line = 7d consolidated avg.</p>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="napTrendCanvas"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="nap-cleanup-section" id="napCleanupWrap">
+              <div class="card-header" style="margin-bottom: 8px">
+                <div>
+                  <h3>Recent Split &amp; Filtered Naps</h3>
+                  <p class="card-desc">Days where close sleeps were merged, micro-naps dropped, or late bedtime onsets excluded.</p>
+                </div>
+              </div>
+              <div id="napCleanupTable"></div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-header">
               <div>
@@ -210,6 +290,65 @@
               </div>
               <div class="canvas-wrap">
                 <canvas id="feedIntervalCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Day vs Night Feeding Goal (<span id="dayFeedWindowLabel">08:00–21:00</span>)</h2>
+                <p class="card-desc">Tracking the shift toward more daytime feeds and fewer overnight wake-up feeds.</p>
+              </div>
+              <div class="controls-block">
+                <div class="segmented" id="dayNightMetricSelector">
+                  <button type="button" class="seg-btn active" data-dn="count">Feed Count</button>
+                  <button type="button" class="seg-btn" data-dn="duration">Duration (min)</button>
+                </div>
+                <div class="legend-inline">
+                  <span><i class="dot" style="background:#F59E0B"></i>Daytime</span>
+                  <span><i class="dot" style="background:#38598B"></i>Nighttime</span>
+                  <span><i class="line-swatch" style="background:#2F6F5E"></i>7d Day Share %</span>
+                </div>
+              </div>
+            </div>
+            <div class="hv-summary-grid" id="dayNightKpis"></div>
+            <div class="grid-2">
+              <div class="canvas-wrap">
+                <canvas id="dayNightDailyCanvas"></canvas>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="dayNightWeeklyCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Bottle Uptake Tracker</h2>
+                <p class="card-desc">Each bottle attempt colored by acceptance tier, with 5-attempt rolling trend and time-of-day breakdown.</p>
+              </div>
+              <div class="legend-inline">
+                <span><i class="dot" style="background:#94A3B8"></i>≤10 mL (Taste)</span>
+                <span><i class="dot" style="background:#64B5F6"></i>11–29 mL</span>
+                <span><i class="dot" style="background:#1E88E5"></i>30–59 mL</span>
+                <span><i class="dot" style="background:#2F6F5E"></i>≥60 mL</span>
+                <span><i class="line-swatch" style="background:#D97706"></i>5-Attempt Avg</span>
+              </div>
+            </div>
+            <div class="hv-summary-grid" id="bottleUptakeKpis"></div>
+            <div class="canvas-wrap" style="margin-bottom:16px">
+              <canvas id="bottleUptakeCanvas"></canvas>
+            </div>
+            <div class="hv-tables-grid">
+              <div>
+                <h3 style="margin-bottom:8px">Acceptance by Time of Day</h3>
+                <div class="period-grid" id="bottlePeriodGrid"></div>
+              </div>
+              <div>
+                <h3 style="margin-bottom:8px">Recent Bottle Attempts</h3>
+                <div class="timeline-list" id="bottleLogTable"></div>
               </div>
             </div>
           </div>
