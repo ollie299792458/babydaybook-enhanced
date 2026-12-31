@@ -7,6 +7,7 @@ import {
   classifyWeightSource,
   computeActionDurationMs,
   computeAnalyticsFromDb,
+  computeFeedingEfficiencyComparison,
   computeWeightedSlopeGPerDay,
   consolidateDayNaps,
   DEFAULT_NAP_CONSOLIDATION_RULES,
@@ -170,6 +171,31 @@ describe("action durations & WHO percentiles", () => {
     expect(noMergeKeepBedtime.merged_fragments).toBe(0);
     expect(noMergeKeepBedtime.dropped_micro).toBe(0);
     expect(noMergeKeepBedtime.dropped_bedtime).toBe(0);
+  });
+
+  it("compares breastfeeding efficiency in early vs recent and custom date modes", () => {
+    const sessions = [
+      { date: "2025-01-01", dur_min: 20 },
+      { date: "2025-01-02", dur_min: 24 },
+      { date: "2025-01-10", dur_min: 18 },
+      { date: "2025-02-05", dur_min: 12 },
+      { date: "2025-02-06", dur_min: 10 },
+    ];
+    const auto = computeFeedingEfficiencyComparison(sessions);
+    expect(auto.mode).toBe("early_vs_recent");
+    expect(auto.before_label).toBe("Early");
+    expect(auto.after_label).toBe("Recent");
+    expect(auto.before.avg_session_min).toBeCloseTo(20.7, 1);
+    expect(auto.after.avg_session_min).toBeCloseTo(11.0, 1);
+
+    const custom = computeFeedingEfficiencyComparison(sessions, "2025-01-10");
+    expect(custom.mode).toBe("custom_date");
+    expect(custom.before_label).toBe("Before 2025-01-10");
+    expect(custom.after_label).toBe("After 2025-01-10");
+    expect(custom.before.sessions).toBe(2);
+    expect(custom.before.avg_session_min).toBeCloseTo(22.0, 1);
+    expect(custom.after.sessions).toBe(2);
+    expect(custom.after.avg_session_min).toBeCloseTo(11.0, 1);
   });
 });
 

@@ -1,5 +1,9 @@
 import "./styles.css";
-import { buildNapSettingAdvisor, DEFAULT_NAP_CONSOLIDATION_RULES } from "./analytics";
+import {
+  buildNapSettingAdvisor,
+  computeFeedingEfficiencyComparison,
+  DEFAULT_NAP_CONSOLIDATION_RULES,
+} from "./analytics";
 import {
   ACTOGRAM_LAYER_DEFS,
   cssVar,
@@ -39,6 +43,7 @@ type DayNightMetric = "count" | "duration";
 
 const savedStd = (localStorage.getItem("bd_growth_standard") || "uk-who-infant") as GrowthStandardId;
 const savedCentileMode = (localStorage.getItem("bd_centile_mode") || "standard+deciles") as CentileDisplayMode;
+const savedBfCompareDate = localStorage.getItem("bd_bf_compare_date") || null;
 
 const state: {
   data: AnalyticsResult | null;
@@ -51,6 +56,7 @@ const state: {
   centileMode: CentileDisplayMode;
   dayNightMetric: DayNightMetric;
   napRules: NapConsolidationRules;
+  bfCompareDate: string | null;
   actogramLayers: Set<string>;
 } = {
   data: null,
@@ -65,6 +71,7 @@ const state: {
     : "standard+deciles",
   dayNightMetric: "count",
   napRules: { ...DEFAULT_NAP_CONSOLIDATION_RULES },
+  bfCompareDate: savedBfCompareDate && /^\d{4}-\d{2}-\d{2}$/.test(savedBfCompareDate) ? savedBfCompareDate : null,
   actogramLayers: new Set([
     "sleeping",
     "breastfeeding",
@@ -396,10 +403,41 @@ function renderSleepTab(): void {
   );
 }
 
+function renderFeedingEfficiencyCard(): void {
+  const data = state.data;
+  if (!data) return;
+  const cmp = state.bfCompareDate
+    ? computeFeedingEfficiencyComparison(data.feeding.bf_sessions, state.bfCompareDate)
+    : data.feeding.efficiency_comparison;
+  const desc =
+    cmp.mode === "custom_date" && cmp.split_date
+      ? `Comparing breastfeeding efficiency before vs after ${cmp.split_date}.`
+      : "Comparing early vs recent breastfeeding efficiency. Pick an optional date to compare before vs after a milestone.";
+  setText("feedingCompareDesc", desc);
+
+  const dateInput = getEl("bfCompareDate") as HTMLInputElement;
+  dateInput.value = state.bfCompareDate || "";
+  getEl("bfCompareClearBtn").hidden = !state.bfCompareDate;
+
+  getEl("feedingCompareCard").innerHTML = `
+    <div class="stat-pair-grid">
+      <div class="mini-stat">
+        <div class="label">${escapeHtml(cmp.before_label)} (${cmp.before.days}d)</div>
+        <div class="val">${cmp.before.sessions ? `${cmp.before.avg_session_min} min/feed` : "—"}</div>
+        <div class="label">${cmp.before.sessions ? `${cmp.before.daily_min} min/day · ${cmp.before.sessions_per_day} feeds/day` : "No feeds in period"}</div>
+      </div>
+      <div class="mini-stat">
+        <div class="label">${escapeHtml(cmp.after_label)} (${cmp.after.days}d)</div>
+        <div class="val" style="color:var(--accent)">${cmp.after.sessions ? `${cmp.after.avg_session_min} min/feed` : "—"}</div>
+        <div class="label">${cmp.after.sessions ? `${cmp.after.daily_min} min/day · ${cmp.after.sessions_per_day} feeds/day` : "No feeds in period"}</div>
+      </div>
+    </div>`;
+}
+
 function renderFeedingTab(): void {
   const data = state.data;
   if (!data) return;
-  const { side_balance, efficiency_comparison, intervals_by_week } = data.feeding;
+  const { side_balance, intervals_by_week } = data.feeding;
   const totalMin = Math.max(1, side_balance.left_min + side_balance.right_min);
   const leftPct = ((side_balance.left_min / totalMin) * 100).toFixed(1);
   const rightPct = ((side_balance.right_min / totalMin) * 100).toFixed(1);
@@ -422,20 +460,7 @@ function renderFeedingTab(): void {
       </div>
     </div>`;
 
-  const cmp = efficiency_comparison;
-  getEl("feedingCompareCard").innerHTML = `
-    <div class="stat-pair-grid">
-      <div class="mini-stat">
-        <div class="label">${escapeHtml(cmp.before_label)} (${cmp.before.days}d)</div>
-        <div class="val">${cmp.before.avg_session_min} min/feed</div>
-        <div class="label">${cmp.before.daily_min} min/day · ${cmp.before.sessions_per_day} feeds/day</div>
-      </div>
-      <div class="mini-stat">
-        <div class="label">${escapeHtml(cmp.after_label)} (${cmp.after.days}d)</div>
-        <div class="val" style="color:var(--accent)">${cmp.after.avg_session_min} min/feed</div>
-        <div class="label">${cmp.after.daily_min} min/day · ${cmp.after.sessions_per_day} feeds/day</div>
-      </div>
-    </div>`;
+  renderFeedingEfficiencyCard();
 
   const feedDaily = sliceByRange(data.feeding.daily).map((d) => ({
     ...d,
@@ -1030,6 +1055,21 @@ function bindUI(): void {
         .forEach((b) => b.classList.toggle("active", b === btn));
       renderDayNightAndBottles();
     });
+  });
+
+  const bfCompareInput = getEl("bfCompareDate") as HTMLInputElement;
+  const bfCompareClearBtn = getEl("bfCompareClearBtn");
+  bfCompareInput.addEventListener("change", () => {
+    const val = bfCompareInput.value.trim();
+    state.bfCompareDate = /^\d{4}-\d{2}-\d{2}$/.test(val) ? val : null;
+    if (state.bfCompareDate) localStorage.setItem("bd_bf_compare_date", state.bfCompareDate);
+    else localStorage.removeItem("bd_bf_compare_date");
+    renderFeedingEfficiencyCard();
+  });
+  bfCompareClearBtn.addEventListener("click", () => {
+    state.bfCompareDate = null;
+    localStorage.removeItem("bd_bf_compare_date");
+    renderFeedingEfficiencyCard();
   });
 
   const napGapSel = getEl("napMergeGap") as HTMLSelectElement;
