@@ -4,6 +4,7 @@ import {
   computeFeedingEfficiencyComparison,
   DEFAULT_NAP_CONSOLIDATION_RULES,
   formatHourClock,
+  summarizeBreastPreference,
   summarizeNightTrainer,
 } from "./analytics";
 import {
@@ -13,10 +14,13 @@ import {
   formatHours,
   renderActogram,
   renderBottleUptakeChart,
+  renderBreastPreferenceMixChart,
+  renderBreastPreferenceTrendChart,
   renderDualLineChart,
   renderExerciseChart,
   renderFeedIntervalChart,
   renderGrowthWhoChart,
+  renderLatchDurationChart,
   renderLongestStretchChart,
   renderNapCountTrendChart,
   renderNapSettingDistChart,
@@ -663,32 +667,203 @@ function renderFeedingEfficiencyCard(): void {
     </div>`;
 }
 
-function renderFeedingTab(): void {
+function renderBreastPreferenceSection(): void {
   const data = state.data;
   if (!data) return;
-  const { side_balance, intervals_by_week } = data.feeding;
-  const totalMin = Math.max(1, side_balance.left_min + side_balance.right_min);
-  const leftPct = ((side_balance.left_min / totalMin) * 100).toFixed(1);
-  const rightPct = ((side_balance.right_min / totalMin) * 100).toFixed(1);
 
-  getEl("sideBalanceCard").innerHTML = `
+  const bp = data.feeding.breast_preference;
+  const slicedDaily = sliceByRange(bp.daily);
+  const cutoffDate = slicedDaily.length ? slicedDaily[0].date : "";
+  const slicedSessions =
+    state.range === "all" || !cutoffDate
+      ? bp.sessions
+      : bp.sessions.filter((s) => s.date >= cutoffDate);
+  const summary = summarizeBreastPreference(slicedDaily, slicedSessions, bp.daily);
+  const milestoneDates = new Set(data.milestones_and_health.moments.map((m) => m.date));
+
+  // Status banner
+  const bannerEl = getEl("bpStatusBanner");
+  const sevLabel =
+    summary.severity === "balanced"
+      ? "Balanced"
+      : summary.severity === "mild"
+      ? "Mild"
+      : summary.severity === "moderate"
+      ? "Moderate"
+      : "Strong";
+  const sideLabel =
+    summary.dominant_side === "right"
+      ? "Right Preference"
+      : summary.dominant_side === "left"
+      ? "Left Preference"
+      : "Side Balance";
+  const trendLabel =
+    summary.trend === "worsening"
+      ? "Worsening"
+      : summary.trend === "improving"
+      ? "Improving"
+      : summary.trend === "stable"
+      ? "Stable"
+      : "Gathering data";
+
+  bannerEl.className = "nap-banner";
+  let badgeClass = "bp-badge-neutral";
+  if (summary.trend === "worsening" || summary.severity === "strong") {
+    bannerEl.classList.add("bp-banner-warn");
+    badgeClass = "bp-badge-warn";
+  } else if (summary.trend === "improving" || summary.severity === "balanced") {
+    bannerEl.classList.add("bp-banner-good");
+    badgeClass = "bp-badge-good";
+  }
+
+  const recentTxt =
+    summary.recent7_right_share_pct !== null
+      ? `${summary.recent7_right_share_pct.toFixed(1)}% right`
+      : `${summary.right_share_pct.toFixed(1)}% right`;
+  const deltaTxt =
+    summary.delta_7d_pts !== null
+      ? ` · ${summary.delta_7d_pts > 0 ? "+" : ""}${summary.delta_7d_pts.toFixed(1)} pts vs prior 7 full days (${summary.prior7_right_share_pct?.toFixed(1)}%)`
+      : "";
+  const slopeTxt =
+    summary.slope_14d_pts_per_week !== null
+      ? ` · 14d slope: ${summary.slope_14d_pts_per_week > 0 ? "+" : ""}${summary.slope_14d_pts_per_week.toFixed(1)} pts/wk`
+      : "";
+
+  bannerEl.innerHTML = `
+    <div class="nap-banner-head">
+      <div class="nap-banner-title">${sevLabel === "Balanced" ? "Balanced nursing" : `${sevLabel} ${sideLabel}`} (${recentTxt})</div>
+      <span class="pill ${badgeClass}">${trendLabel}</span>
+    </div>
+    <p class="nap-banner-reason">Last 7 full days averaged ${recentTxt}${deltaTxt}${slopeTxt}.</p>`;
+
+  // Selected-range balance bar
+  const totalMin = summary.left_min + summary.right_min;
+  const leftPct = totalMin > 0 ? summary.left_share_pct.toFixed(1) : "50.0";
+  const rightPct = totalMin > 0 ? summary.right_share_pct.toFixed(1) : "50.0";
+  getEl("bpBalanceBar").innerHTML = `
     <div class="balance-bar">
       <div class="balance-left" style="width:${leftPct}%">Left ${leftPct}%</div>
       <div class="balance-right" style="width:${rightPct}%">Right ${rightPct}%</div>
-    </div>
-    <div class="stat-pair-grid">
-      <div class="mini-stat">
-        <div class="label">Left Total</div>
-        <div class="val">${(side_balance.left_min / 60).toFixed(1)} hrs</div>
-        <div class="label">${side_balance.left_sessions} sessions started</div>
-      </div>
-      <div class="mini-stat">
-        <div class="label">Right Total</div>
-        <div class="val">${(side_balance.right_min / 60).toFixed(1)} hrs</div>
-        <div class="label">${side_balance.right_sessions} sessions started</div>
-      </div>
     </div>`;
 
+  // KPI grid
+  const deltaKpiVal =
+    summary.delta_7d_pts !== null
+      ? `${summary.delta_7d_pts > 0 ? "+" : ""}${summary.delta_7d_pts.toFixed(1)} pts`
+      : "—";
+  const slopeSub =
+    summary.slope_14d_pts_per_week !== null
+      ? `14d trend ${summary.slope_14d_pts_per_week > 0 ? "+" : ""}${summary.slope_14d_pts_per_week.toFixed(1)} pts/wk`
+      : "Needs ≥4d for slope";
+  const avgLatchText =
+    summary.avg_left_latch_min !== null || summary.avg_right_latch_min !== null
+      ? `${summary.avg_left_latch_min !== null ? `${summary.avg_left_latch_min}m` : "—"} L vs ${summary.avg_right_latch_min !== null ? `${summary.avg_right_latch_min}m` : "—"} R`
+      : "—";
+
+  getEl("bpKpiGrid").innerHTML = `
+    <div class="mini-stat">
+      <div class="label">Last 7d Right Share</div>
+      <div class="val">${summary.recent7_right_share_pct !== null ? `${summary.recent7_right_share_pct.toFixed(1)}%` : "—"}</div>
+      <div class="label">${summary.prior7_right_share_pct !== null ? `Prior 7d: ${summary.prior7_right_share_pct.toFixed(1)}%` : "Range: " + summary.right_share_pct.toFixed(1) + "%"}</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">7d Change vs Prior</div>
+      <div class="val" style="color:${summary.trend === "worsening" ? "#d9467a" : summary.trend === "improving" ? "var(--accent)" : "var(--text)"}">${deltaKpiVal}</div>
+      <div class="label">${slopeSub}</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Right-Only Feeds</div>
+      <div class="val">${summary.right_only_pct.toFixed(1)}%</div>
+      <div class="label">${summary.right_only_count} R-only · ${summary.both_count} Both · ${summary.left_only_count} L-only</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Avg Latch Duration</div>
+      <div class="val">${avgLatchText}</div>
+      <div class="label">${summary.left_sessions} L / ${summary.right_sessions} R latches · ${summary.short_left_count} short L (&lt;${bp.short_latch_threshold_min}m, ${summary.short_left_pct}%)</div>
+    </div>`;
+
+  // Daily trend chart
+  renderBreastPreferenceTrendChart("bpShareTrendCanvas", slicedDaily, {
+    milestoneDates,
+    showMilestones: state.showMilestones,
+  });
+
+  // Weekly charts (slice to weeks overlapping selected range)
+  const visibleWeeks =
+    state.range === "all" || !cutoffDate
+      ? bp.weekly
+      : bp.weekly.filter((w) => w.end_date >= cutoffDate);
+  renderBreastPreferenceMixChart("bpWeeklyMixCanvas", visibleWeeks);
+  renderLatchDurationChart("bpLatchDurCanvas", visibleWeeks);
+
+  // Time of day cards
+  getEl("bpPeriodGrid").innerHTML = summary.periods
+    .map((p) => {
+      const rShare = p.right_share_pct ?? 50;
+      const lShare = 100 - rShare;
+      const shareTxt = p.right_share_pct !== null ? `${p.right_share_pct.toFixed(1)}% R` : "No data";
+      const latchTxt =
+        p.avg_left_latch_min !== null || p.avg_right_latch_min !== null
+          ? `${p.avg_left_latch_min !== null ? `${p.avg_left_latch_min}m` : "—"} L / ${p.avg_right_latch_min !== null ? `${p.avg_right_latch_min}m` : "—"} R`
+          : "No timed latches";
+      return `
+        <div class="period-card">
+          <div class="p-title">${escapeHtml(p.label)}</div>
+          <div class="p-stat">${shareTxt}</div>
+          <div class="mini-balance-bar">
+            <div class="mini-balance-left" style="width:${p.feeds ? lShare : 50}%"></div>
+            <div class="mini-balance-right" style="width:${p.feeds ? rShare : 50}%"></div>
+          </div>
+          <div class="p-sub">${p.feeds} feeds · ${p.right_only_pct}% R-only · ${p.short_left_count} short L</div>
+          <div class="p-sub">Avg latch: ${latchTxt}</div>
+        </div>`;
+    })
+    .join("");
+
+  // Side-by-side pumping balance
+  const p = summary.pumping;
+  const pumpEl = getEl("bpPumpCard");
+  if (!p.has_side_data) {
+    pumpEl.innerHTML = `
+      <div class="bp-pump-note">
+        No side-tagged pumping sessions found in the selected range. Once pumping entries include a side (Left/Right) or side-by-side volumes/durations, left vs right output and compensation vs nursing share will appear here.
+      </div>`;
+  } else {
+    const pLeftPct = (p.left_share_pct ?? 50).toFixed(1);
+    const pRightPct = (p.right_share_pct ?? 50).toFixed(1);
+    const diffPts =
+      p.left_share_pct !== null ? (p.left_share_pct - summary.left_share_pct).toFixed(1) : null;
+    const compNote =
+      diffPts !== null
+        ? `Left share is ${Number(diffPts) >= 0 ? "+" : ""}${diffPts} pts vs nursed Left share (${summary.left_share_pct.toFixed(1)}%).`
+        : "";
+    pumpEl.innerHTML = `
+      <div class="balance-bar" style="margin-top:0">
+        <div class="balance-left" style="width:${pLeftPct}%">Left ${pLeftPct}%</div>
+        <div class="balance-right" style="width:${pRightPct}%">Right ${pRightPct}%</div>
+      </div>
+      <div class="stat-pair-grid">
+        <div class="mini-stat">
+          <div class="label">Left Pumped</div>
+          <div class="val">${Math.round(p.left_ml)} mL</div>
+          <div class="label">${p.left_sessions} sessions · ${p.avg_left_ml !== null ? `${p.avg_left_ml} mL/avg` : "—"}</div>
+        </div>
+        <div class="mini-stat">
+          <div class="label">Right Pumped</div>
+          <div class="val">${Math.round(p.right_ml)} mL</div>
+          <div class="label">${p.right_sessions} sessions · ${p.avg_right_ml !== null ? `${p.avg_right_ml} mL/avg` : "—"}</div>
+        </div>
+      </div>
+      ${compNote ? `<p class="card-desc" style="margin-top:8px">${compNote}</p>` : ""}`;
+  }
+}
+
+function renderFeedingTab(): void {
+  const data = state.data;
+  if (!data) return;
+  const { intervals_by_week } = data.feeding;
+
+  renderBreastPreferenceSection();
   renderFeedingEfficiencyCard();
 
   const feedDaily = sliceByRange(data.feeding.daily).map((d) => ({

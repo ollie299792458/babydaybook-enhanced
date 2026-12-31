@@ -298,35 +298,92 @@
 
         <!-- TAB 3: FEEDING & PUMPING -->
         <section class="tab-panel" id="panel-feeding">
-          <div class="grid-2">
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3>Breastfeeding Left vs Right Balance</h3>
-                  <p class="card-desc">Total duration and session distribution across all feeds.</p>
+          <div class="card" id="breastPreferenceCard">
+            <div class="card-header">
+              <div>
+                <h2>Breast Preference Tracker</h2>
+                <p class="card-desc">Track Left vs Right nursing balance, session mix, latch duration, time-of-day acceptance, and side-by-side pumping to see whether a preference is worsening.</p>
+              </div>
+              <div class="legend-inline">
+                <span><i class="dot" style="background:#D9467A"></i>Left-leaning (&lt;50%)</span>
+                <span><i class="dot" style="background:#F48FB1"></i>Right-leaning (&gt;50%)</span>
+                <span><i class="line-swatch" style="background:#D97706"></i>7d Rolling Right %</span>
+                <span><i class="line-swatch" style="background:#2F6F5E"></i>50% Balance</span>
+              </div>
+            </div>
+
+            <div class="nap-banner" id="bpStatusBanner"></div>
+            <div id="bpBalanceBar"></div>
+            <div class="hv-summary-grid" id="bpKpiGrid"></div>
+
+            <div class="canvas-wrap">
+              <canvas id="bpShareTrendCanvas"></canvas>
+            </div>
+
+            <div class="grid-2" style="margin-top: 16px">
+              <div>
+                <div class="card-header" style="margin-bottom: 8px">
+                  <div>
+                    <h3>Weekly Feed Mix (Right-Only vs Both vs Left-Only)</h3>
+                    <p class="card-desc">A rising right-only share signals growing left-side avoidance.</p>
+                  </div>
+                  <div class="legend-inline">
+                    <span><i class="dot" style="background:#D9467A"></i>Left-only</span>
+                    <span><i class="dot" style="background:#2F6F5E"></i>Both</span>
+                    <span><i class="dot" style="background:#F48FB1"></i>Right-only</span>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="bpWeeklyMixCanvas"></canvas>
                 </div>
               </div>
-              <div id="sideBalanceCard"></div>
-            </div>
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3>Breastfeeding Efficiency Comparison</h3>
-                  <p class="card-desc" id="feedingCompareDesc">Comparing early vs recent breastfeeding efficiency.</p>
+              <div>
+                <div class="card-header" style="margin-bottom: 8px">
+                  <div>
+                    <h3>Weekly Avg Latch Duration (Left vs Right)</h3>
+                    <p class="card-desc">Mean minutes per latch when that side is offered.</p>
+                  </div>
+                  <div class="legend-inline">
+                    <span><i class="dot" style="background:#D9467A"></i>Left avg</span>
+                    <span><i class="dot" style="background:#EA580C"></i>Right avg</span>
+                  </div>
                 </div>
-                <div class="compare-date-controls">
-                  <input
-                    type="date"
-                    id="bfCompareDate"
-                    class="select-control"
-                    aria-label="Optional comparison milestone date"
-                    title="Optional: compare feeds before vs after a specific date"
-                  />
-                  <button type="button" id="bfCompareClearBtn" class="ghost-btn" hidden>Reset</button>
+                <div class="canvas-wrap">
+                  <canvas id="bpLatchDurCanvas"></canvas>
                 </div>
               </div>
-              <div id="feedingCompareCard"></div>
             </div>
+
+            <div class="grid-2" style="margin-top: 16px">
+              <div>
+                <h3 style="margin-bottom: 8px">Preference by Time of Day</h3>
+                <div class="period-grid" id="bpPeriodGrid"></div>
+              </div>
+              <div id="bpPumpSection">
+                <h3 style="margin-bottom: 8px">Side-by-Side Pumping Balance</h3>
+                <div id="bpPumpCard"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Breastfeeding Efficiency Comparison</h3>
+                <p class="card-desc" id="feedingCompareDesc">Comparing early vs recent breastfeeding efficiency.</p>
+              </div>
+              <div class="compare-date-controls">
+                <input
+                  type="date"
+                  id="bfCompareDate"
+                  class="select-control"
+                  aria-label="Optional comparison milestone date"
+                  title="Optional: compare feeds before vs after a specific date"
+                />
+                <button type="button" id="bfCompareClearBtn" class="ghost-btn" hidden>Reset</button>
+              </div>
+            </div>
+            <div id="feedingCompareCard"></div>
           </div>
 
           <div class="card">

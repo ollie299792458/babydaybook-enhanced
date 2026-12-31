@@ -7,6 +7,8 @@ import {
 import type {
   ActogramDay,
   BottleAttempt,
+  BreastPreferenceDaily,
+  BreastPreferenceWeekly,
   ConsolidatedNapDay,
   FeedIntervalWeek,
   GrowthMetricKey,
@@ -1629,5 +1631,308 @@ export function renderNightTrainerChart(
         <div>Target min interval: ${fmtHoursMin(p.projected_min_h)}</div>
         <div>Est. weight: ~${p.est_weight_kg} kg (cap ${p.weight_cap_h}h)</div>`;
     }
+  });
+}
+
+export function renderBreastPreferenceTrendChart(
+  canvasId: string,
+  rows: BreastPreferenceDaily[],
+  opts: {
+    milestoneDates?: Set<string>;
+    showMilestones?: boolean;
+  } = {}
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!rows.length) {
+    attachHover(canvas, () => null);
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No breastfeeding sessions in selected range", w / 2, h / 2);
+    return;
+  }
+
+  const pad = { left: 46, right: 20, top: 22, bottom: 32 };
+  const plotW = Math.max(100, w - pad.left - pad.right);
+  const plotH = Math.max(100, h - pad.top - pad.bottom);
+  const yOf = (pct: number) => pad.top + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  // Balanced band (45%–55%)
+  ctx.fillStyle = "rgba(47, 111, 94, 0.08)";
+  ctx.fillRect(pad.left, yOf(55), plotW, yOf(45) - yOf(55));
+
+  // Grid lines 0, 25, 50, 75, 100
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (const tick of [0, 25, 50, 75, 100]) {
+    const y = yOf(tick);
+    ctx.save();
+    if (tick === 50) {
+      ctx.strokeStyle = "#2F6F5E";
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.2;
+    } else {
+      ctx.lineWidth = 1;
+    }
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillText(`${tick}%`, pad.left - 6, y + 4);
+  }
+
+  const slotW = plotW / rows.length;
+  const barW = Math.max(2, Math.min(18, slotW * 0.68));
+  const labelEvery = Math.max(1, Math.ceil(rows.length / 8));
+  const yMid = yOf(50);
+
+  rows.forEach((r, idx) => {
+    const cx = pad.left + idx * slotW + slotW / 2;
+    const x = cx - barW / 2;
+
+    if (r.right_share_pct !== null) {
+      const yVal = yOf(r.right_share_pct);
+      const isRightLeaning = r.right_share_pct >= 50;
+      ctx.fillStyle = isRightLeaning ? "#F48FB1" : "#D9467A";
+      const top = Math.min(yMid, yVal);
+      const barH = Math.max(1.5, Math.abs(yVal - yMid));
+      ctx.globalAlpha = 0.85;
+      ctx.fillRect(x, top, barW, barH);
+      ctx.globalAlpha = 1;
+    }
+
+    if (opts.showMilestones && opts.milestoneDates?.has(r.date)) {
+      ctx.fillStyle = "#d97706";
+      ctx.font = "11px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("★", cx, pad.top + 10);
+    }
+
+    if (idx % labelEvery === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(r.date.slice(-5), cx, pad.top + plotH + 17);
+    }
+  });
+
+  // 7-day rolling Right % line
+  ctx.strokeStyle = "#D97706";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  let penDown = false;
+  rows.forEach((r, idx) => {
+    if (r.rolling7_right_share_pct === null) {
+      penDown = false;
+      return;
+    }
+    const cx = pad.left + idx * slotW + slotW / 2;
+    const y = yOf(r.rolling7_right_share_pct);
+    if (!penDown) {
+      ctx.moveTo(cx, y);
+      penDown = true;
+    } else {
+      ctx.lineTo(cx, y);
+    }
+  });
+  ctx.stroke();
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const r = rows[idx];
+    const parts = [`<strong>${escapeHtml(r.date)} (D${r.day_num})</strong>`];
+    if (r.right_share_pct !== null) {
+      const leftPct = (100 - r.right_share_pct).toFixed(1);
+      parts.push(`<div>• Right share: <strong>${r.right_share_pct.toFixed(1)}%</strong> (${leftPct}% Left)</div>`);
+    } else {
+      parts.push(`<div>• No timed breastfeeding recorded</div>`);
+    }
+    if (r.rolling7_right_share_pct !== null) {
+      parts.push(`<div>• 7d rolling Right %: ${r.rolling7_right_share_pct.toFixed(1)}%</div>`);
+    }
+    parts.push(`<div>• Duration: ${r.left_min.toFixed(1)}m L / ${r.right_min.toFixed(1)}m R</div>`);
+    parts.push(`<div>• Feeds: ${r.left_only_count} L-only · ${r.both_count} Both · ${r.right_only_count} R-only</div>`);
+    if (r.pump_left_ml + r.pump_right_ml > 0) {
+      parts.push(`<div>• Pumped: ${Math.round(r.pump_left_ml)} mL L / ${Math.round(r.pump_right_ml)} mL R</div>`);
+    }
+    return parts.join("");
+  });
+}
+
+export function renderBreastPreferenceMixChart(
+  canvasId: string,
+  rows: BreastPreferenceWeekly[]
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!rows.length) {
+    attachHover(canvas, () => null);
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No weekly feed mix data", w / 2, h / 2);
+    return;
+  }
+
+  const pad = { left: 46, right: 16, top: 20, bottom: 32 };
+  const plotW = Math.max(100, w - pad.left - pad.right);
+  const plotH = Math.max(100, h - pad.top - pad.bottom);
+  const yOf = (pct: number) => pad.top + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (const tick of [0, 25, 50, 75, 100]) {
+    const y = yOf(tick);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${tick}%`, pad.left - 6, y + 4);
+  }
+
+  const slotW = plotW / rows.length;
+  const barW = Math.max(4, Math.min(36, slotW * 0.68));
+  const labelEvery = Math.max(1, Math.ceil(rows.length / 10));
+
+  rows.forEach((r, idx) => {
+    const x = pad.left + idx * slotW + (slotW - barW) / 2;
+    if (r.feeds_total > 0) {
+      let curY = pad.top + plotH;
+      const segs = [
+        { pct: r.left_only_pct, color: "#D9467A" },
+        { pct: r.both_pct, color: "#2F6F5E" },
+        { pct: r.right_only_pct, color: "#F48FB1" },
+      ];
+      for (const s of segs) {
+        if (s.pct <= 0) continue;
+        const segH = (s.pct / 100) * plotH;
+        ctx.fillStyle = s.color;
+        ctx.fillRect(x, curY - segH, barW, segH);
+        curY -= segH;
+      }
+    }
+
+    if (idx % labelEvery === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(r.label, x + barW / 2, pad.top + plotH + 17);
+    }
+  });
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const r = rows[idx];
+    return `<strong>${escapeHtml(r.label)} (${escapeHtml(r.start_date)} → ${escapeHtml(r.end_date)})</strong>
+      <div>• Total feeds: ${r.feeds_total}</div>
+      <div>• Right-only: ${r.right_only_count} (${r.right_only_pct.toFixed(1)}%)</div>
+      <div>• Both sides: ${r.both_count} (${r.both_pct.toFixed(1)}%)</div>
+      <div>• Left-only: ${r.left_only_count} (${r.left_only_pct.toFixed(1)}%)</div>`;
+  });
+}
+
+export function renderLatchDurationChart(
+  canvasId: string,
+  rows: BreastPreferenceWeekly[]
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  const vals: number[] = [];
+  for (const r of rows) {
+    if (r.avg_left_latch_min !== null) vals.push(r.avg_left_latch_min);
+    if (r.avg_right_latch_min !== null) vals.push(r.avg_right_latch_min);
+  }
+  if (!rows.length || !vals.length) {
+    attachHover(canvas, () => null);
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No timed latch duration data", w / 2, h / 2);
+    return;
+  }
+
+  const pad = { left: 46, right: 16, top: 20, bottom: 32 };
+  const plotW = Math.max(100, w - pad.left - pad.right);
+  const plotH = Math.max(100, h - pad.top - pad.bottom);
+  const maxY = Math.max(5, ...vals) * 1.15;
+  const slotW = plotW / rows.length;
+  const xOf = (idx: number) => pad.left + idx * slotW + slotW / 2;
+  const yOf = (v: number) => pad.top + plotH - (v / maxY) * plotH;
+
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxY / 4) * i;
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${v.toFixed(0)}m`, pad.left - 6, y + 4);
+  }
+
+  const labelEvery = Math.max(1, Math.ceil(rows.length / 10));
+  rows.forEach((r, idx) => {
+    if (idx % labelEvery === 0 || idx === rows.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(r.label, xOf(idx), pad.top + plotH + 17);
+    }
+  });
+
+  const drawSide = (key: "avg_left_latch_min" | "avg_right_latch_min", color: string) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    let penDown = false;
+    rows.forEach((r, idx) => {
+      const v = r[key];
+      if (v === null) {
+        penDown = false;
+        return;
+      }
+      const x = xOf(idx);
+      const y = yOf(v);
+      if (!penDown) {
+        ctx.moveTo(x, y);
+        penDown = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = color;
+    rows.forEach((r, idx) => {
+      const v = r[key];
+      if (v === null) return;
+      ctx.beginPath();
+      ctx.arc(xOf(idx), yOf(v), 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  };
+
+  drawSide("avg_left_latch_min", "#D9467A");
+  drawSide("avg_right_latch_min", "#EA580C");
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const r = rows[idx];
+    return `<strong>${escapeHtml(r.label)} (${escapeHtml(r.start_date)} → ${escapeHtml(r.end_date)})</strong>
+      <div>• Left avg latch: ${r.avg_left_latch_min !== null ? `${r.avg_left_latch_min.toFixed(1)} min` : "—"}</div>
+      <div>• Right avg latch: ${r.avg_right_latch_min !== null ? `${r.avg_right_latch_min.toFixed(1)} min` : "—"}</div>
+      <div>• Short left latches (&lt;3m): ${r.short_left_count} (${r.short_left_pct.toFixed(1)}%)</div>`;
   });
 }

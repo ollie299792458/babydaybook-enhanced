@@ -216,6 +216,130 @@ export interface SideBalance {
   right_sessions: number;
 }
 
+export type BreastPreferencePeriodKey = "morning" | "afternoon" | "evening" | "night";
+export type BreastPreferenceFeedType = "left_only" | "right_only" | "both";
+export type BreastPreferenceSeverity = "balanced" | "mild" | "moderate" | "strong";
+export type BreastPreferenceTrend = "worsening" | "improving" | "stable" | "insufficient";
+
+export interface BreastPreferenceSession {
+  date: string;
+  hour: number;
+  period: BreastPreferencePeriodKey;
+  left_min: number;
+  right_min: number;
+  feed_type: BreastPreferenceFeedType;
+  short_left_latch: boolean;
+  short_right_latch: boolean;
+}
+
+export interface BreastPreferenceDaily {
+  date: string;
+  day_num: number;
+  left_min: number;
+  right_min: number;
+  total_min: number;
+  right_share_pct: number | null;
+  rolling7_right_share_pct: number | null;
+  left_only_count: number;
+  right_only_count: number;
+  both_count: number;
+  left_latches: number;
+  right_latches: number;
+  short_left_count: number;
+  short_right_count: number;
+  avg_left_latch_min: number | null;
+  avg_right_latch_min: number | null;
+  pump_left_ml: number;
+  pump_right_ml: number;
+  pump_left_sessions: number;
+  pump_right_sessions: number;
+}
+
+export interface BreastPreferenceWeekly {
+  week: number;
+  label: string;
+  start_date: string;
+  end_date: string;
+  feeds_total: number;
+  left_only_count: number;
+  both_count: number;
+  right_only_count: number;
+  left_only_pct: number;
+  both_pct: number;
+  right_only_pct: number;
+  right_share_pct: number | null;
+  avg_left_latch_min: number | null;
+  avg_right_latch_min: number | null;
+  short_left_count: number;
+  short_left_pct: number;
+  pump_left_ml: number;
+  pump_right_ml: number;
+}
+
+export interface BreastPreferencePeriodStat {
+  period: BreastPreferencePeriodKey;
+  label: string;
+  feeds: number;
+  left_min: number;
+  right_min: number;
+  right_share_pct: number | null;
+  left_only_count: number;
+  right_only_count: number;
+  both_count: number;
+  right_only_pct: number;
+  avg_left_latch_min: number | null;
+  avg_right_latch_min: number | null;
+  short_left_count: number;
+}
+
+export interface BreastPreferencePumpSummary {
+  has_side_data: boolean;
+  left_ml: number;
+  right_ml: number;
+  left_sessions: number;
+  right_sessions: number;
+  left_share_pct: number | null;
+  right_share_pct: number | null;
+  avg_left_ml: number | null;
+  avg_right_ml: number | null;
+}
+
+export interface BreastPreferenceSummary {
+  window_days: number;
+  left_min: number;
+  right_min: number;
+  left_share_pct: number;
+  right_share_pct: number;
+  left_sessions: number;
+  right_sessions: number;
+  left_only_count: number;
+  right_only_count: number;
+  both_count: number;
+  right_only_pct: number;
+  avg_left_latch_min: number | null;
+  avg_right_latch_min: number | null;
+  short_left_count: number;
+  short_left_pct: number;
+  short_right_count: number;
+  dominant_side: "right" | "left" | "balanced";
+  severity: BreastPreferenceSeverity;
+  trend: BreastPreferenceTrend;
+  recent7_right_share_pct: number | null;
+  prior7_right_share_pct: number | null;
+  delta_7d_pts: number | null;
+  slope_14d_pts_per_week: number | null;
+  periods: BreastPreferencePeriodStat[];
+  pumping: BreastPreferencePumpSummary;
+}
+
+export interface BreastPreferenceData {
+  short_latch_threshold_min: number;
+  daily: BreastPreferenceDaily[];
+  weekly: BreastPreferenceWeekly[];
+  sessions: BreastPreferenceSession[];
+  summary: BreastPreferenceSummary;
+}
+
 export interface FeedingPeriodStats {
   days: number;
   sessions: number;
@@ -540,6 +664,7 @@ export interface AnalyticsResult {
   feeding: {
     daily: FeedingDaily[];
     side_balance: SideBalance;
+    breast_preference: BreastPreferenceData;
     efficiency_comparison: FeedingEfficiencyComparison;
     bf_sessions: FeedingSessionPoint[];
     intervals_by_week: FeedIntervalWeek[];

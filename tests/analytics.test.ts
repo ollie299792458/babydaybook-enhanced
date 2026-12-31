@@ -12,8 +12,10 @@ import {
   consolidateDayNaps,
   DEFAULT_NAP_CONSOLIDATION_RULES,
   estimateWeightMaxStretchH,
+  summarizeBreastPreference,
   summarizeNightTrainer,
 } from "../src/analytics";
+import type { BreastPreferenceDaily, BreastPreferenceSession } from "../src/types";
 import { localTimeMs, splitIntervalByLocalDay } from "../src/time";
 import { estimateWhoPercentile, WHO_BOYS_WEIGHT_KG, whoCurvesSeries } from "../src/who";
 import { buildStandardCurves, estimatePercentileForStandard } from "../src/growthStandards";
@@ -243,6 +245,206 @@ describe("action durations & WHO percentiles", () => {
     expect(custom.after.sessions).toBe(2);
     expect(custom.after.avg_session_min).toBeCloseTo(11.0, 1);
   });
+
+  it("summarizes worsening and improving breast preference trends accurately", () => {
+    const makeDay = (
+      dayNum: number,
+      leftMin: number,
+      rightMin: number,
+      leftOnly: number,
+      rightOnly: number,
+      both: number
+    ): BreastPreferenceDaily => {
+      const tot = leftMin + rightMin;
+      return {
+        date: `2026-10-${String(dayNum).padStart(2, "0")}`,
+        day_num: dayNum,
+        left_min: leftMin,
+        right_min: rightMin,
+        total_min: tot,
+        right_share_pct: tot > 0 ? Math.round((rightMin / tot) * 1000) / 10 : null,
+        rolling7_right_share_pct: null,
+        left_only_count: leftOnly,
+        right_only_count: rightOnly,
+        both_count: both,
+        left_latches: leftOnly + both,
+        right_latches: rightOnly + both,
+        short_left_count: 0,
+        short_right_count: 0,
+        avg_left_latch_min: null,
+        avg_right_latch_min: null,
+        pump_left_ml: 20,
+        pump_right_ml: 10,
+        pump_left_sessions: 1,
+        pump_right_sessions: 1,
+      };
+    };
+
+    // 15 days (14 full days + 1 partial day at end): prior 7d ~52% R, recent 7d ~68% R
+    const worseningDaily: BreastPreferenceDaily[] = [
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 1, 48, 52, 1, 1, 2)),
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 8, 32, 68, 0, 3, 1)),
+      makeDay(15, 5, 25, 0, 1, 0),
+    ];
+
+    const sessions: BreastPreferenceSession[] = [
+      {
+        date: "2026-10-10",
+        hour: 9,
+        period: "morning",
+        left_min: 2,
+        right_min: 14,
+        feed_type: "both",
+        short_left_latch: true,
+        short_right_latch: false,
+      },
+      {
+        date: "2026-10-10",
+        hour: 14,
+        period: "afternoon",
+        left_min: 0,
+        right_min: 16,
+        feed_type: "right_only",
+        short_left_latch: false,
+        short_right_latch: false,
+      },
+      {
+        date: "2026-10-10",
+        hour: 23,
+        period: "night",
+        left_min: 10,
+        right_min: 10,
+        feed_type: "both",
+        short_left_latch: false,
+        short_right_latch: false,
+      },
+    ];
+
+    const worsening = summarizeBreastPreference(worseningDaily, sessions, worseningDaily);
+    expect(worsening.recent7_right_share_pct).toBeCloseTo(68, 1);
+    expect(worsening.prior7_right_share_pct).toBeCloseTo(52, 1);
+    expect(worsening.delta_7d_pts).toBeCloseTo(16, 1);
+    expect(worsening.slope_14d_pts_per_week).toBeGreaterThan(0);
+    expect(worsening.dominant_side).toBe("right");
+    expect(worsening.severity).toBe("moderate");
+    expect(worsening.trend).toBe("worsening");
+    expect(worsening.avg_left_latch_min).toBeCloseTo(6, 1);
+    expect(worsening.avg_right_latch_min).toBeCloseTo(13.3, 1);
+    expect(worsening.short_left_count).toBe(1);
+    expect(worsening.short_left_pct).toBeCloseTo(50, 1);
+    expect(worsening.periods.find((p) => p.period === "afternoon")?.right_share_pct).toBe(100);
+    expect(worsening.periods.find((p) => p.period === "night")?.right_share_pct).toBe(50);
+    expect(worsening.pumping.has_side_data).toBe(true);
+    expect(worsening.pumping.left_ml).toBe(300);
+    expect(worsening.pumping.right_ml).toBe(150);
+
+    // Improving scenario: prior 7d ~68% R -> recent 7d ~56% R
+    const improvingDaily: BreastPreferenceDaily[] = [
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 1, 32, 68, 0, 3, 1)),
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 8, 44, 56, 1, 1, 2)),
+      makeDay(15, 10, 10, 0, 0, 1),
+    ];
+    const improving = summarizeBreastPreference(improvingDaily, sessions, improvingDaily);
+    expect(improving.delta_7d_pts).toBeCloseTo(-12, 1);
+    expect(improving.trend).toBe("improving");
+  });
+});
+
+describe("synthetic sql.js breast preference integration", () => {
+  it("tracks breastfeeding preference and side-by-side pumping via side and left/right_volume", async () => {
+    const wasmPath = path.join(ROOT, "node_modules", "sql.js", "dist", "sql-wasm.wasm");
+    const SQL = await initSqlJs({ locateFile: () => wasmPath });
+
+    const seedCommon = (db: import("sql.js").Database, includeSplitVolCols: boolean) => {
+      const birthMs = localTimeMs(2026, 9, 1, 8, 0, "Europe/London");
+      db.run(`CREATE TABLE babies (name TEXT, gender TEXT, birthday INTEGER, daytime_range TEXT, sleep_prediction_nap_count INTEGER);`);
+      db.run(`INSERT INTO babies VALUES ('Baby', 'boy', ?, '08:00-21:00', 4);`, [birthMs]);
+      db.run(`CREATE TABLE da_types (uid TEXT, title TEXT, color TEXT);`);
+      db.run(`CREATE TABLE groups (uid TEXT, title TEXT);`);
+      db.run(`CREATE TABLE growth (date_millis INTEGER, weight REAL, height REAL, head_size REAL, notes TEXT);`);
+      db.run(`INSERT INTO growth VALUES (?, 3.5, 50, 35, 'Midwife');`, [birthMs]);
+      db.run(`CREATE TABLE moments (date_millis INTEGER, description TEXT);`);
+      db.run(
+        `CREATE TABLE daily_actions (
+          type TEXT, start_millis INTEGER, end_millis INTEGER, duration INTEGER,
+          left_duration INTEGER, right_duration INTEGER, side TEXT,
+          pee INTEGER, poo INTEGER, temperature REAL, volume REAL
+          ${includeSplitVolCols ? ", left_volume REAL, right_volume REAL" : ""},
+          group_uid TEXT, notes TEXT, user_uid TEXT
+        );`
+      );
+
+      // 15 days of feeds shifting from 50% R (days 1-7) to 70% R (days 8-14) + partial day 15
+      for (let d = 1; d <= 15; d++) {
+        const dayStart = localTimeMs(2026, 9, d, 9, 0, "Europe/London");
+        const isLate = d >= 8;
+        const lMs = (isLate ? 6 : 10) * 60_000;
+        const rMs = (isLate ? 14 : 10) * 60_000;
+        if (includeSplitVolCols) {
+          db.run(
+            `INSERT INTO daily_actions VALUES ('breastfeeding', ?, ?, 0, ?, ?, 'right', 0, 0, 0, 0, 0, 0, '', '', 'u1');`,
+            [dayStart, dayStart + lMs + rMs, lMs, rMs]
+          );
+          if (d % 2 === 0) {
+            db.run(
+              `INSERT INTO daily_actions VALUES ('breastfeeding', ?, ?, 0, 0, ?, 'right', 0, 0, 0, 0, 0, 0, '', '', 'u1');`,
+              [dayStart + 3 * 3_600_000, dayStart + 3 * 3_600_000 + 12 * 60_000, 12 * 60_000]
+            );
+          }
+          db.run(
+            `INSERT INTO daily_actions VALUES ('pump', ?, ?, 600000, 0, 0, '', 0, 0, 0, 90, 60, 30, '', '', 'u1');`,
+            [dayStart + 5 * 3_600_000, dayStart + 5 * 3_600_000 + 600_000]
+          );
+        } else {
+          db.run(
+            `INSERT INTO daily_actions VALUES ('breastfeeding', ?, ?, 0, ?, ?, 'right', 0, 0, 0, 0, '', '', 'u1');`,
+            [dayStart, dayStart + lMs + rMs, lMs, rMs]
+          );
+          db.run(
+            `INSERT INTO daily_actions VALUES ('pump', ?, ?, 300000, 0, 0, 'left', 0, 0, 0, 50, '', '', 'u1');`,
+            [dayStart + 4 * 3_600_000, dayStart + 4 * 3_600_000 + 300_000]
+          );
+          db.run(
+            `INSERT INTO daily_actions VALUES ('pump', ?, ?, 300000, 0, 0, 'right', 0, 0, 0, 30, '', '', 'u1');`,
+            [dayStart + 5 * 3_600_000, dayStart + 5 * 3_600_000 + 300_000]
+          );
+        }
+      }
+    };
+
+    // Case 1: pumping logged with side='left' / 'right'
+    const dbSide = new SQL.Database();
+    try {
+      seedCommon(dbSide, false);
+      const res = computeAnalyticsFromDb(dbSide, "synthetic-side.db", "Europe/London");
+      const bp = res.feeding.breast_preference;
+      expect(bp.daily.length).toBe(15);
+      expect(bp.weekly.length).toBe(3);
+      expect(bp.sessions.length).toBe(15);
+      expect(bp.summary.trend).toBe("worsening");
+      expect(bp.summary.pumping.has_side_data).toBe(true);
+      expect(bp.summary.pumping.left_ml).toBe(750);
+      expect(bp.summary.pumping.right_ml).toBe(450);
+      expect(res.insights.some((i) => i.title === "Breast Preference")).toBe(true);
+      expect(Number.isNaN(bp.summary.recent7_right_share_pct ?? 0)).toBe(false);
+    } finally {
+      dbSide.close();
+    }
+
+    // Case 2: pumping logged with left_volume / right_volume columns
+    const dbSplit = new SQL.Database();
+    try {
+      seedCommon(dbSplit, true);
+      const res = computeAnalyticsFromDb(dbSplit, "synthetic-split.db", "Europe/London");
+      const bp = res.feeding.breast_preference;
+      expect(bp.summary.pumping.has_side_data).toBe(true);
+      expect(bp.summary.pumping.left_ml).toBe(900);
+      expect(bp.summary.pumping.right_ml).toBe(450);
+      expect(bp.summary.right_only_count).toBeGreaterThan(0);
+    } finally {
+      dbSplit.close();
+    }
+  });
 });
 
 function createSyntheticDb(SQL: Awaited<ReturnType<typeof initSqlJs>>) {
@@ -367,6 +569,9 @@ describe("sql.js integration", () => {
 
       expect(res.feeding.day_night_daily).toHaveLength(32);
       expect(res.feeding.day_night_weekly.length).toBeGreaterThanOrEqual(5);
+      expect(res.feeding.breast_preference.daily).toHaveLength(32);
+      expect(Number.isNaN(res.feeding.breast_preference.summary.right_share_pct)).toBe(false);
+      expect(Number.isNaN(res.feeding.breast_preference.summary.left_share_pct)).toBe(false);
       expect(res.feeding.bottle_attempts).toHaveLength(32);
       for (const b of res.feeding.bottle_attempts) {
         expect(Number.isNaN(b.rolling5_ml)).toBe(false);

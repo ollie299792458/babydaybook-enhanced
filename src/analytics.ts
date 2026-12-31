@@ -17,6 +17,15 @@ import type {
   BottleAttempt,
   BottleTimeOfDayPeriod,
   BottleUptakeTier,
+  BreastPreferenceDaily,
+  BreastPreferenceFeedType,
+  BreastPreferencePeriodKey,
+  BreastPreferencePeriodStat,
+  BreastPreferenceSession,
+  BreastPreferenceSeverity,
+  BreastPreferenceSummary,
+  BreastPreferenceTrend,
+  BreastPreferenceWeekly,
   CaregiverSummary,
   CircadianHour,
   ConsolidatedNapDay,
@@ -89,9 +98,241 @@ export interface DailyActionRow {
   poo: number;
   temperature: number;
   volume: number;
+  left_volume?: number;
+  right_volume?: number;
   group_uid: string;
   notes: string;
   user_uid: string;
+}
+
+export const SHORT_LATCH_THRESHOLD_MIN = 3;
+
+const BP_PERIOD_DEFS: ReadonlyArray<{ key: BreastPreferencePeriodKey; label: string }> = [
+  { key: "morning", label: "Morning (08–12)" },
+  { key: "afternoon", label: "Afternoon (12–17)" },
+  { key: "evening", label: "Evening (17–21)" },
+  { key: "night", label: "Night (21–08)" },
+];
+
+function computeWindowRightShare(rows: BreastPreferenceDaily[]): number | null {
+  let l = 0;
+  let r = 0;
+  for (const row of rows) {
+    l += row.left_min;
+    r += row.right_min;
+  }
+  const tot = l + r;
+  return tot > 0 ? round1((r / tot) * 100) : null;
+}
+
+function computeRightShareSlopePerWeek(rows: BreastPreferenceDaily[]): number | null {
+  const pts: Array<{ x: number; y: number }> = [];
+  rows.forEach((row, idx) => {
+    if (row.right_share_pct !== null) {
+      pts.push({ x: idx, y: row.right_share_pct });
+    }
+  });
+  if (pts.length < 4) return null;
+  const meanX = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+  const meanY = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+  let num = 0;
+  let den = 0;
+  for (const p of pts) {
+    const dx = p.x - meanX;
+    num += dx * (p.y - meanY);
+    den += dx * dx;
+  }
+  if (den <= 0) return null;
+  return round1((num / den) * 7);
+}
+
+export function summarizeBreastPreference(
+  daily: BreastPreferenceDaily[],
+  sessions: BreastPreferenceSession[],
+  trendSourceDaily?: BreastPreferenceDaily[]
+): BreastPreferenceSummary {
+  let leftMin = 0;
+  let rightMin = 0;
+  let pumpLeftMl = 0;
+  let pumpRightMl = 0;
+  let pumpLeftSessions = 0;
+  let pumpRightSessions = 0;
+
+  for (const d of daily) {
+    leftMin += d.left_min;
+    rightMin += d.right_min;
+    pumpLeftMl += d.pump_left_ml;
+    pumpRightMl += d.pump_right_ml;
+    pumpLeftSessions += d.pump_left_sessions;
+    pumpRightSessions += d.pump_right_sessions;
+  }
+
+  let leftSessions = 0;
+  let rightSessions = 0;
+  let leftLatchSum = 0;
+  let rightLatchSum = 0;
+  let leftOnlyCount = 0;
+  let rightOnlyCount = 0;
+  let bothCount = 0;
+  let shortLeftCount = 0;
+  let shortRightCount = 0;
+
+  const periodBuckets = new Map<
+    BreastPreferencePeriodKey,
+    {
+      feeds: number;
+      leftMin: number;
+      rightMin: number;
+      leftOnly: number;
+      rightOnly: number;
+      both: number;
+      leftLatches: number;
+      rightLatches: number;
+      shortLeft: number;
+    }
+  >();
+  for (const pd of BP_PERIOD_DEFS) {
+    periodBuckets.set(pd.key, {
+      feeds: 0,
+      leftMin: 0,
+      rightMin: 0,
+      leftOnly: 0,
+      rightOnly: 0,
+      both: 0,
+      leftLatches: 0,
+      rightLatches: 0,
+      shortLeft: 0,
+    });
+  }
+
+  for (const s of sessions) {
+    if (s.feed_type === "left_only") leftOnlyCount += 1;
+    else if (s.feed_type === "right_only") rightOnlyCount += 1;
+    else bothCount += 1;
+
+    if (s.left_min > 0) {
+      leftSessions += 1;
+      leftLatchSum += s.left_min;
+    }
+    if (s.right_min > 0) {
+      rightSessions += 1;
+      rightLatchSum += s.right_min;
+    }
+    if (s.short_left_latch) shortLeftCount += 1;
+    if (s.short_right_latch) shortRightCount += 1;
+
+    const bucket = periodBuckets.get(s.period);
+    if (bucket) {
+      bucket.feeds += 1;
+      bucket.leftMin += s.left_min;
+      bucket.rightMin += s.right_min;
+      if (s.feed_type === "left_only") bucket.leftOnly += 1;
+      else if (s.feed_type === "right_only") bucket.rightOnly += 1;
+      else bucket.both += 1;
+      if (s.left_min > 0) bucket.leftLatches += 1;
+      if (s.right_min > 0) bucket.rightLatches += 1;
+      if (s.short_left_latch) bucket.shortLeft += 1;
+    }
+  }
+
+  const totalMin = leftMin + rightMin;
+  const rightSharePct = totalMin > 0 ? round1((rightMin / totalMin) * 100) : 50;
+  const leftSharePct = totalMin > 0 ? round1(100 - rightSharePct) : 50;
+  const totalSessions = sessions.length;
+  const rightOnlyPct = totalSessions > 0 ? round1((rightOnlyCount / totalSessions) * 100) : 0;
+
+  const source = trendSourceDaily ?? daily;
+  const fullSource = source.length > 7 ? source.slice(0, -1) : source;
+  const recent7Rows = fullSource.slice(-7);
+  const prior7Rows = fullSource.length > 7 ? fullSource.slice(-14, -7) : [];
+  const last14Rows = fullSource.slice(-14);
+
+  const recent7RightPct = computeWindowRightShare(recent7Rows);
+  const prior7RightPct = prior7Rows.length > 0 ? computeWindowRightShare(prior7Rows) : null;
+  const delta7dPts =
+    recent7RightPct !== null && prior7RightPct !== null
+      ? round1(recent7RightPct - prior7RightPct)
+      : null;
+  const slope14dPtsPerWeek = computeRightShareSlopePerWeek(last14Rows);
+
+  const basisPct = recent7RightPct ?? rightSharePct;
+  const dominantSide: "right" | "left" | "balanced" =
+    basisPct >= 55 ? "right" : basisPct <= 45 ? "left" : "balanced";
+  const dominance = Math.max(basisPct, 100 - basisPct);
+  const severity: BreastPreferenceSeverity =
+    dominance < 55 ? "balanced" : dominance < 62 ? "mild" : dominance < 70 ? "moderate" : "strong";
+
+  let trend: BreastPreferenceTrend = "insufficient";
+  if (delta7dPts !== null) {
+    if (dominantSide === "left" && (recent7RightPct ?? 50) < 50) {
+      trend = delta7dPts <= -2.5 ? "worsening" : delta7dPts >= 2.5 ? "improving" : "stable";
+    } else {
+      trend = delta7dPts >= 2.5 ? "worsening" : delta7dPts <= -2.5 ? "improving" : "stable";
+    }
+  }
+
+  const periods: BreastPreferencePeriodStat[] = BP_PERIOD_DEFS.map((pd) => {
+    const b = periodBuckets.get(pd.key)!;
+    const pTot = b.leftMin + b.rightMin;
+    return {
+      period: pd.key,
+      label: pd.label,
+      feeds: b.feeds,
+      left_min: round1(b.leftMin),
+      right_min: round1(b.rightMin),
+      right_share_pct: pTot > 0 ? round1((b.rightMin / pTot) * 100) : null,
+      left_only_count: b.leftOnly,
+      right_only_count: b.rightOnly,
+      both_count: b.both,
+      right_only_pct: b.feeds > 0 ? round1((b.rightOnly / b.feeds) * 100) : 0,
+      avg_left_latch_min: b.leftLatches > 0 ? round1(b.leftMin / b.leftLatches) : null,
+      avg_right_latch_min: b.rightLatches > 0 ? round1(b.rightMin / b.rightLatches) : null,
+      short_left_count: b.shortLeft,
+    };
+  });
+
+  const pumpTotalMl = pumpLeftMl + pumpRightMl;
+  const hasPumpSideData = pumpTotalMl > 0 || pumpLeftSessions + pumpRightSessions > 0;
+  const pumpLeftShare = pumpTotalMl > 0 ? round1((pumpLeftMl / pumpTotalMl) * 100) : null;
+  const pumpRightShare = pumpLeftShare !== null ? round1(100 - pumpLeftShare) : null;
+
+  return {
+    window_days: daily.length,
+    left_min: round1(leftMin),
+    right_min: round1(rightMin),
+    left_share_pct: leftSharePct,
+    right_share_pct: rightSharePct,
+    left_sessions: leftSessions,
+    right_sessions: rightSessions,
+    left_only_count: leftOnlyCount,
+    right_only_count: rightOnlyCount,
+    both_count: bothCount,
+    right_only_pct: rightOnlyPct,
+    avg_left_latch_min: leftSessions > 0 ? round1(leftLatchSum / leftSessions) : null,
+    avg_right_latch_min: rightSessions > 0 ? round1(rightLatchSum / rightSessions) : null,
+    short_left_count: shortLeftCount,
+    short_left_pct: leftSessions > 0 ? round1((shortLeftCount / leftSessions) * 100) : 0,
+    short_right_count: shortRightCount,
+    dominant_side: dominantSide,
+    severity,
+    trend,
+    recent7_right_share_pct: recent7RightPct,
+    prior7_right_share_pct: prior7RightPct,
+    delta_7d_pts: delta7dPts,
+    slope_14d_pts_per_week: slope14dPtsPerWeek,
+    periods,
+    pumping: {
+      has_side_data: hasPumpSideData,
+      left_ml: round1(pumpLeftMl),
+      right_ml: round1(pumpRightMl),
+      left_sessions: pumpLeftSessions,
+      right_sessions: pumpRightSessions,
+      left_share_pct: pumpLeftShare,
+      right_share_pct: pumpRightShare,
+      avg_left_ml: pumpLeftSessions > 0 ? round1(pumpLeftMl / pumpLeftSessions) : null,
+      avg_right_ml: pumpRightSessions > 0 ? round1(pumpRightMl / pumpRightSessions) : null,
+    },
+  };
 }
 
 function queryObjects<T extends object>(db: Database, sql: string): T[] {
@@ -1035,10 +1276,21 @@ export function computeAnalyticsFromDb(
     groups.set(g.uid, String(g.title || "").trim());
   }
 
+  const actionCols = new Set(
+    queryObjects<{ name: string }>(db, "PRAGMA table_info(daily_actions)").map((c) =>
+      String(c.name || "").toLowerCase()
+    )
+  );
+  const optionalVolCols = [
+    actionCols.has("left_volume") ? "left_volume" : null,
+    actionCols.has("right_volume") ? "right_volume" : null,
+  ].filter((c): c is string => c !== null);
+  const extraSelect = optionalVolCols.length ? `, ${optionalVolCols.join(", ")}` : "";
+
   const actions = queryObjects<DailyActionRow>(
     db,
     `SELECT type, start_millis, end_millis, duration, left_duration, right_duration,
-            side, pee, poo, temperature, volume, group_uid, notes, user_uid
+            side, pee, poo, temperature, volume${extraSelect}, group_uid, notes, user_uid
      FROM daily_actions
      ORDER BY start_millis ASC`
   );
@@ -1101,6 +1353,15 @@ export function computeAnalyticsFromDb(
   const bfTotalMin = new Map<string, number>();
   const bfSessions: Array<{ date: string; dur_min: number; side: string }> = [];
 
+  const bpSessions: BreastPreferenceSession[] = [];
+  const bpLeftOnly = new Map<string, number>();
+  const bpRightOnly = new Map<string, number>();
+  const bpBoth = new Map<string, number>();
+  const bpLeftLatches = new Map<string, number>();
+  const bpRightLatches = new Map<string, number>();
+  const bpShortLeft = new Map<string, number>();
+  const bpShortRight = new Map<string, number>();
+
   const bottleCount = new Map<string, number>();
   const bottleBmMl = new Map<string, number>();
   const bottleFormulaMl = new Map<string, number>();
@@ -1108,6 +1369,10 @@ export function computeAnalyticsFromDb(
 
   const pumpCount = new Map<string, number>();
   const pumpMl = new Map<string, number>();
+  const pumpLeftMl = new Map<string, number>();
+  const pumpRightMl = new Map<string, number>();
+  const pumpLeftSessions = new Map<string, number>();
+  const pumpRightSessions = new Map<string, number>();
 
   const feedTimestamps: number[] = [];
 
@@ -1327,11 +1592,55 @@ export function computeAnalyticsFromDb(
       const lMin = (Number(a.left_duration) || 0) / 60_000;
       const rMin = (Number(a.right_duration) || 0) / 60_000;
       const totMin = lMin + rMin > 0 ? lMin + rMin : durMin;
+      const rawSide = String(a.side || "").trim().toLowerCase();
 
       incMap(bfCount, dStr, 1);
       incMap(bfLeftMin, dStr, lMin);
       incMap(bfRightMin, dStr, rMin);
       incMap(bfTotalMin, dStr, totMin);
+
+      const feedType: BreastPreferenceFeedType =
+        lMin > 0 && rMin > 0
+          ? "both"
+          : lMin > 0
+          ? "left_only"
+          : rMin > 0
+          ? "right_only"
+          : rawSide === "left" || rawSide === "l"
+          ? "left_only"
+          : rawSide === "right" || rawSide === "r"
+          ? "right_only"
+          : "both";
+      const period: BreastPreferencePeriodKey =
+        lp.hour >= 8 && lp.hour < 12
+          ? "morning"
+          : lp.hour >= 12 && lp.hour < 17
+          ? "afternoon"
+          : lp.hour >= 17 && lp.hour < 21
+          ? "evening"
+          : "night";
+      const shortLeft = lMin > 0 && lMin < SHORT_LATCH_THRESHOLD_MIN;
+      const shortRight = rMin > 0 && rMin < SHORT_LATCH_THRESHOLD_MIN;
+
+      if (feedType === "left_only") incMap(bpLeftOnly, dStr, 1);
+      else if (feedType === "right_only") incMap(bpRightOnly, dStr, 1);
+      else incMap(bpBoth, dStr, 1);
+      if (lMin > 0) incMap(bpLeftLatches, dStr, 1);
+      if (rMin > 0) incMap(bpRightLatches, dStr, 1);
+      if (shortLeft) incMap(bpShortLeft, dStr, 1);
+      if (shortRight) incMap(bpShortRight, dStr, 1);
+
+      bpSessions.push({
+        date: dStr,
+        hour: lp.hour,
+        period,
+        left_min: round2(lMin),
+        right_min: round2(rMin),
+        feed_type: feedType,
+        short_left_latch: shortLeft,
+        short_right_latch: shortRight,
+      });
+
       if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) {
         incMap(dayFeedsCount, dStr, 1);
         incMap(dayBfMin, dStr, totMin);
@@ -1409,8 +1718,42 @@ export function computeAnalyticsFromDb(
         notes,
       });
     } else if (atype === "pump") {
+      const vol = Number(a.volume) || 0;
       incMap(pumpCount, dStr, 1);
-      incMap(pumpMl, dStr, Number(a.volume) || 0);
+      incMap(pumpMl, dStr, vol);
+
+      const leftVol = Number(a.left_volume) || 0;
+      const rightVol = Number(a.right_volume) || 0;
+      const pSide = String(a.side || "").trim().toLowerCase();
+      const lDur = Number(a.left_duration) || 0;
+      const rDur = Number(a.right_duration) || 0;
+
+      if (leftVol > 0 || rightVol > 0) {
+        if (leftVol > 0) {
+          incMap(pumpLeftMl, dStr, leftVol);
+          incMap(pumpLeftSessions, dStr, 1);
+        }
+        if (rightVol > 0) {
+          incMap(pumpRightMl, dStr, rightVol);
+          incMap(pumpRightSessions, dStr, 1);
+        }
+      } else if (pSide === "left" || pSide === "l") {
+        incMap(pumpLeftMl, dStr, vol);
+        incMap(pumpLeftSessions, dStr, 1);
+      } else if (pSide === "right" || pSide === "r") {
+        incMap(pumpRightMl, dStr, vol);
+        incMap(pumpRightSessions, dStr, 1);
+      } else if (lDur > 0 || rDur > 0) {
+        const durSum = lDur + rDur;
+        if (lDur > 0) {
+          incMap(pumpLeftMl, dStr, (vol * lDur) / durSum);
+          incMap(pumpLeftSessions, dStr, 1);
+        }
+        if (rDur > 0) {
+          incMap(pumpRightMl, dStr, (vol * rDur) / durSum);
+          incMap(pumpRightSessions, dStr, 1);
+        }
+      }
     } else if (atype === "diaper_change") {
       const pee = Number(a.pee) || 0;
       const poo = Number(a.poo) || 0;
@@ -1748,6 +2091,103 @@ export function computeAnalyticsFromDb(
     left_sessions: bfSessions.filter((s) => s.side === "left").length,
     right_sessions: bfSessions.filter((s) => s.side === "right").length,
   };
+
+  // Breast preference daily, weekly & summary
+  const breastPreferenceDaily: BreastPreferenceDaily[] = dateStrs.map((dStr, idx) => {
+    const lMin = bfLeftMin.get(dStr) || 0;
+    const rMin = bfRightMin.get(dStr) || 0;
+    const totMin = lMin + rMin;
+    const lLatches = bpLeftLatches.get(dStr) || 0;
+    const rLatches = bpRightLatches.get(dStr) || 0;
+
+    let winL = 0;
+    let winR = 0;
+    for (let j = Math.max(0, idx - 6); j <= idx; j++) {
+      const dj = dateStrs[j];
+      winL += bfLeftMin.get(dj) || 0;
+      winR += bfRightMin.get(dj) || 0;
+    }
+    const winTot = winL + winR;
+
+    return {
+      date: dStr,
+      day_num: idx + 1,
+      left_min: round1(lMin),
+      right_min: round1(rMin),
+      total_min: round1(totMin),
+      right_share_pct: totMin > 0 ? round1((rMin / totMin) * 100) : null,
+      rolling7_right_share_pct: winTot > 0 ? round1((winR / winTot) * 100) : null,
+      left_only_count: bpLeftOnly.get(dStr) || 0,
+      right_only_count: bpRightOnly.get(dStr) || 0,
+      both_count: bpBoth.get(dStr) || 0,
+      left_latches: lLatches,
+      right_latches: rLatches,
+      short_left_count: bpShortLeft.get(dStr) || 0,
+      short_right_count: bpShortRight.get(dStr) || 0,
+      avg_left_latch_min: lLatches > 0 ? round1(lMin / lLatches) : null,
+      avg_right_latch_min: rLatches > 0 ? round1(rMin / rLatches) : null,
+      pump_left_ml: round1(pumpLeftMl.get(dStr) || 0),
+      pump_right_ml: round1(pumpRightMl.get(dStr) || 0),
+      pump_left_sessions: pumpLeftSessions.get(dStr) || 0,
+      pump_right_sessions: pumpRightSessions.get(dStr) || 0,
+    };
+  });
+
+  const breastPreferenceWeekly: BreastPreferenceWeekly[] = [];
+  for (let w = 0; w < numWeeks; w++) {
+    const chunk = breastPreferenceDaily.slice(w * 7, (w + 1) * 7);
+    if (!chunk.length) continue;
+    let wLMin = 0;
+    let wRMin = 0;
+    let wLOnly = 0;
+    let wBoth = 0;
+    let wROnly = 0;
+    let wLLatches = 0;
+    let wRLatches = 0;
+    let wShortL = 0;
+    let wPumpL = 0;
+    let wPumpR = 0;
+    for (const r of chunk) {
+      wLMin += r.left_min;
+      wRMin += r.right_min;
+      wLOnly += r.left_only_count;
+      wBoth += r.both_count;
+      wROnly += r.right_only_count;
+      wLLatches += r.left_latches;
+      wRLatches += r.right_latches;
+      wShortL += r.short_left_count;
+      wPumpL += r.pump_left_ml;
+      wPumpR += r.pump_right_ml;
+    }
+    const wTotFeeds = wLOnly + wBoth + wROnly;
+    const wTotMin = wLMin + wRMin;
+    const lOnlyPct = wTotFeeds > 0 ? round1((wLOnly / wTotFeeds) * 100) : 0;
+    const bothPct = wTotFeeds > 0 ? round1((wBoth / wTotFeeds) * 100) : 0;
+    const rOnlyPct = wTotFeeds > 0 ? round1(Math.max(0, 100 - lOnlyPct - bothPct)) : 0;
+
+    breastPreferenceWeekly.push({
+      week: w + 1,
+      label: `W${w + 1}`,
+      start_date: chunk[0].date,
+      end_date: chunk[chunk.length - 1].date,
+      feeds_total: wTotFeeds,
+      left_only_count: wLOnly,
+      both_count: wBoth,
+      right_only_count: wROnly,
+      left_only_pct: lOnlyPct,
+      both_pct: bothPct,
+      right_only_pct: rOnlyPct,
+      right_share_pct: wTotMin > 0 ? round1((wRMin / wTotMin) * 100) : null,
+      avg_left_latch_min: wLLatches > 0 ? round1(wLMin / wLLatches) : null,
+      avg_right_latch_min: wRLatches > 0 ? round1(wRMin / wRLatches) : null,
+      short_left_count: wShortL,
+      short_left_pct: wLLatches > 0 ? round1((wShortL / wLLatches) * 100) : 0,
+      pump_left_ml: round1(wPumpL),
+      pump_right_ml: round1(wPumpR),
+    });
+  }
+
+  const bpSummary = summarizeBreastPreference(breastPreferenceDaily, bpSessions, breastPreferenceDaily);
 
   // Growth
   const weightPts: GrowthPoint[] = [];
@@ -2175,6 +2615,40 @@ export function computeAnalyticsFromDb(
     });
   }
 
+  if (
+    bpSummary.recent7_right_share_pct !== null &&
+    (Math.abs(bpSummary.recent7_right_share_pct - 50) >= 5 ||
+      Math.abs(bpSummary.delta_7d_pts ?? 0) >= 2.5)
+  ) {
+    const sideLbl =
+      bpSummary.dominant_side === "right"
+        ? "Right"
+        : bpSummary.dominant_side === "left"
+        ? "Left"
+        : "Side Balance";
+    const trendLbl =
+      bpSummary.trend === "worsening"
+        ? "Worsening"
+        : bpSummary.trend === "improving"
+        ? "Improving"
+        : bpSummary.trend === "stable"
+        ? "Stable"
+        : "Tracking";
+    const deltaPart =
+      bpSummary.delta_7d_pts !== null
+        ? ` (${bpSummary.delta_7d_pts > 0 ? "+" : ""}${bpSummary.delta_7d_pts} pts vs prior 7d)`
+        : "";
+    const latchPart =
+      bpSummary.avg_left_latch_min !== null && bpSummary.avg_right_latch_min !== null
+        ? ` Avg latch: ${bpSummary.avg_left_latch_min}m L vs ${bpSummary.avg_right_latch_min}m R.`
+        : "";
+    insights.push({
+      title: "Breast Preference",
+      badge: `${sideLbl} · ${trendLbl}`,
+      text: `Last 7 full days averaged ${bpSummary.recent7_right_share_pct}% right-side nursing${deltaPart}. ${bpSummary.right_only_pct}% of tracked feeds were right-only.${latchPart}`,
+    });
+  }
+
   if (longestSleepEver.dur_min > 0) {
     insights.push({
       title: "Longest Sleep Stretch",
@@ -2241,6 +2715,13 @@ export function computeAnalyticsFromDb(
     feeding: {
       daily: feedingDaily,
       side_balance: sideBalance,
+      breast_preference: {
+        short_latch_threshold_min: SHORT_LATCH_THRESHOLD_MIN,
+        daily: breastPreferenceDaily,
+        weekly: breastPreferenceWeekly,
+        sessions: bpSessions,
+        summary: bpSummary,
+      },
       efficiency_comparison: efficiencyComparison,
       bf_sessions: bfSessionPoints,
       intervals_by_week: intervalsByWeek,

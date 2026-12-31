@@ -1141,3 +1141,60 @@ h3 {
 .night-jump-btn:hover {
   filter: brightness(0.96);
 }
+
+.nap-banner.bp-banner-warn {
+  background: rgba(217, 70, 122, 0.11);
+  border-left-color: #d9467a;
+}
+
+.nap-banner.bp-banner-good {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
+
+.bp-badge-warn {
+  background: rgba(217, 70, 122, 0.16);
+  color: #be185d;
+}
+
+[data-theme="dark"] .bp-badge-warn {
+  color: #f48fb1;
+}
+
+.bp-badge-good {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.bp-badge-neutral {
+  background: rgba(148, 163, 184, 0.22);
+  color: var(--muted);
+}
+
+.mini-balance-bar {
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  background: var(--border);
+  margin: 6px 0;
+}
+
+.mini-balance-left {
+  background: #d9467a;
+  height: 100%;
+}
+
+.mini-balance-right {
+  background: #f48fb1;
+  height: 100%;
+}
+
+.bp-pump-note {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
