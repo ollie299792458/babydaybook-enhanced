@@ -3,6 +3,8 @@ import {
   buildNapSettingAdvisor,
   computeFeedingEfficiencyComparison,
   DEFAULT_NAP_CONSOLIDATION_RULES,
+  formatHourClock,
+  summarizeNightTrainer,
 } from "./analytics";
 import {
   ACTOGRAM_LAYER_DEFS,
@@ -18,6 +20,7 @@ import {
   renderLongestStretchChart,
   renderNapCountTrendChart,
   renderNapSettingDistChart,
+  renderNightTrainerChart,
   renderStackedBarChart,
   renderWeightVelocityChart,
   setTooltipElement,
@@ -35,6 +38,7 @@ import type {
   GrowthMetricKey,
   NapConsolidationRules,
   NapSettingAdvisorData,
+  NightTrainerScope,
 } from "./types";
 
 type TabId = "rhythm" | "sleep" | "feeding" | "growth" | "activities";
@@ -57,6 +61,8 @@ const state: {
   dayNightMetric: DayNightMetric;
   napRules: NapConsolidationRules;
   bfCompareDate: string | null;
+  nightScope: NightTrainerScope;
+  nightTargetOverrideH: number | null;
   actogramLayers: Set<string>;
 } = {
   data: null,
@@ -72,6 +78,8 @@ const state: {
   dayNightMetric: "count",
   napRules: { ...DEFAULT_NAP_CONSOLIDATION_RULES },
   bfCompareDate: savedBfCompareDate && /^\d{4}-\d{2}-\d{2}$/.test(savedBfCompareDate) ? savedBfCompareDate : null,
+  nightScope: "whole_night",
+  nightTargetOverrideH: null,
   actogramLayers: new Set([
     "sleeping",
     "breastfeeding",
@@ -207,18 +215,23 @@ function renderActogramLayerPills(): void {
 }
 
 function syncNapRuleControls(): void {
+  const nightSel = getEl("napNightContGap") as HTMLSelectElement;
   const gapSel = getEl("napMergeGap") as HTMLSelectElement;
   const minSel = getEl("napMinDur") as HTMLSelectElement;
   const exclChk = getEl("napExclBedtime") as HTMLInputElement;
+  nightSel.value = String(state.napRules.night_continuation_gap_min);
   gapSel.value = String(state.napRules.merge_gap_min);
   minSel.value = String(state.napRules.min_nap_min);
   exclChk.checked = state.napRules.exclude_bedtime_onset;
 
   const isSmart =
+    state.napRules.night_continuation_gap_min ===
+      DEFAULT_NAP_CONSOLIDATION_RULES.night_continuation_gap_min &&
     state.napRules.merge_gap_min === DEFAULT_NAP_CONSOLIDATION_RULES.merge_gap_min &&
     state.napRules.min_nap_min === DEFAULT_NAP_CONSOLIDATION_RULES.min_nap_min &&
     state.napRules.exclude_bedtime_onset === DEFAULT_NAP_CONSOLIDATION_RULES.exclude_bedtime_onset;
   const isRaw =
+    state.napRules.night_continuation_gap_min === 0 &&
     state.napRules.merge_gap_min === 0 &&
     state.napRules.min_nap_min === 0 &&
     !state.napRules.exclude_bedtime_onset;
@@ -232,6 +245,7 @@ function getActiveNapAdvisor(): NapSettingAdvisorData | null {
   if (!data) return null;
   const base = data.sleep.nap_advisor;
   const rulesMatchDefault =
+    state.napRules.night_continuation_gap_min === base.rules.night_continuation_gap_min &&
     state.napRules.merge_gap_min === base.rules.merge_gap_min &&
     state.napRules.min_nap_min === base.rules.min_nap_min &&
     state.napRules.exclude_bedtime_onset === base.rules.exclude_bedtime_onset;
@@ -240,6 +254,7 @@ function getActiveNapAdvisor(): NapSettingAdvisorData | null {
   }
   return buildNapSettingAdvisor(sliceByRange(data.sleep.daily), {
     configuredAppNapCount: base.configured_app_nap_count,
+    daytimeRange: base.daytime_range,
     dayStartHour: base.day_start_hour,
     dayEndHour: base.day_end_hour,
     lastDate: base.last_date,
@@ -248,27 +263,33 @@ function getActiveNapAdvisor(): NapSettingAdvisorData | null {
   });
 }
 
+function formatNapActionHeadline(
+  rec: number,
+  configured: number | null,
+  action: NapSettingAdvisorData["action"]
+): string {
+  if (configured === null) return `Set Nap Count to ${rec}`;
+  if (action === "keep") return `Keep at ${rec}`;
+  if (action === "raise") return `Raise: ${configured} → ${rec}`;
+  return `Lower: ${configured} → ${rec}`;
+}
+
 function renderNapAdvisorOnly(): void {
   const adv = getActiveNapAdvisor();
   if (!adv) return;
 
   const appCfg = adv.configured_app_nap_count;
   const rec = adv.recommended_nap_count;
-  const isChange = adv.action === "raise" || adv.action === "lower";
+  const rawRec = adv.raw_recommended_nap_count;
+  const isTrueChange = adv.action === "raise" || adv.action === "lower";
+  const isRawChange = adv.raw_action === "raise" || adv.raw_action === "lower";
 
-  const bannerEl = getEl("napSettingBanner");
-  bannerEl.classList.toggle("nap-banner-change", isChange);
+  const dayStartStr = formatHourClock(adv.day_start_hour);
+  const dayEndStr = formatHourClock(adv.day_end_hour);
+  setText("napExclBedtimeLabel", `Exclude bedtime onset (≥${dayEndStr})`);
 
-  let headline = `Recommended App Nap Count: ${rec}`;
-  if (appCfg !== null) {
-    if (adv.action === "keep") {
-      headline = `Keep App Nap Count at ${rec}`;
-    } else if (adv.action === "raise") {
-      headline = `Raise App Nap Count: ${appCfg} → ${rec}`;
-    } else if (adv.action === "lower") {
-      headline = `Lower App Nap Count: ${appCfg} → ${rec}`;
-    }
-  }
+  const trueHeadline = formatNapActionHeadline(rec, appCfg, adv.action);
+  const rawHeadline = formatNapActionHeadline(rawRec, appCfg, adv.raw_action);
 
   let trendBadge = "Stable schedule";
   if (adv.trend_delta !== null) {
@@ -283,49 +304,109 @@ function renderNapAdvisorOnly(): void {
 
   const rangeLabel =
     state.range === "14" ? "Last 14d" : state.range === "30" ? "Last 30d" : "All Time";
-  const cleanupSummary =
-    adv.rules.merge_gap_min > 0 || adv.rules.min_nap_min > 0 || adv.rules.exclude_bedtime_onset
-      ? `After merging sleeps ≤${adv.rules.merge_gap_min}m apart${adv.rules.min_nap_min > 0 ? `, filtering <${adv.rules.min_nap_min}m micro-dozes` : ""}${adv.rules.exclude_bedtime_onset ? ", and excluding bedtime onset" : ""}, true naps average ${adv.consolidated_avg}/day (median ${adv.consolidated_median}, mode ${adv.consolidated_mode}) vs ${adv.raw_avg} raw logged entries.`
-      : `Using raw unmerged sleep entries (${adv.raw_avg}/day, median ${adv.consolidated_median}, mode ${adv.consolidated_mode}) with no split-nap consolidation applied.`;
+  const hasRules =
+    adv.rules.night_continuation_gap_min > 0 ||
+    adv.rules.merge_gap_min > 0 ||
+    adv.rules.min_nap_min > 0 ||
+    adv.rules.exclude_bedtime_onset;
+  const rulePhrases: string[] = [];
+  if (adv.rules.night_continuation_gap_min > 0) {
+    rulePhrases.push(
+      `excluding post-${dayStartStr} night continuations (≤${adv.rules.night_continuation_gap_min}m wake)`
+    );
+  }
+  if (adv.rules.merge_gap_min > 0) {
+    rulePhrases.push(`merging sleeps ≤${adv.rules.merge_gap_min}m apart`);
+  }
+  if (adv.rules.min_nap_min > 0) {
+    rulePhrases.push(`filtering <${adv.rules.min_nap_min}m micro-dozes`);
+  }
+  if (adv.rules.exclude_bedtime_onset) {
+    rulePhrases.push(`excluding bedtime onset (≥${dayEndStr})`);
+  }
+  const trueReason = hasRules
+    ? `${rangeLabel} (${adv.window_days}d): ${adv.consolidated_avg}/day (median ${adv.consolidated_median}, mode ${adv.consolidated_mode}) after ${rulePhrases.join(", ")}.`
+    : `${rangeLabel} (${adv.window_days}d): ${adv.consolidated_avg}/day (median ${adv.consolidated_median}, mode ${adv.consolidated_mode}) with no cleanup rules applied.`;
 
-  bannerEl.innerHTML = `
-    <div class="nap-banner-head">
-      <div class="nap-banner-title">${escapeHtml(headline)}</div>
-      <span class="insight-badge">${escapeHtml(trendBadge)}</span>
+  const rawDiff = Math.round((adv.raw_avg - adv.consolidated_avg) * 10) / 10;
+  const diffLabel = rawDiff > 0 ? `+${rawDiff}/day vs True` : "Same as True";
+  const rawReason = `${rangeLabel} (${adv.window_days}d): ${adv.raw_avg}/day (median ${adv.raw_median}, mode ${adv.raw_mode}) logged inside app daytime range ${adv.daytime_range}.`;
+
+  getEl("napSettingBanner").innerHTML = `
+    <div class="nap-banner ${isTrueChange ? "nap-banner-change" : ""}">
+      <div class="nap-banner-head">
+        <div>
+          <div class="nap-banner-kicker">True Naps (Consolidated)</div>
+          <div class="nap-banner-title">${escapeHtml(trueHeadline)}</div>
+        </div>
+        <span class="insight-badge">${escapeHtml(trendBadge)}</span>
+      </div>
+      <p class="nap-banner-reason">${escapeHtml(trueReason)}</p>
     </div>
-    <p class="nap-banner-reason">${escapeHtml(rangeLabel)} (${adv.window_days} full days): ${escapeHtml(cleanupSummary)}</p>`;
+    <div class="nap-banner ${isRawChange ? "nap-banner-change" : ""}">
+      <div class="nap-banner-head">
+        <div>
+          <div class="nap-banner-kicker">Raw / App-Counted Naps</div>
+          <div class="nap-banner-title">${escapeHtml(rawHeadline)}</div>
+        </div>
+        <span class="insight-badge">${escapeHtml(diffLabel)}</span>
+      </div>
+      <p class="nap-banner-reason">${escapeHtml(rawReason)}</p>
+    </div>`;
 
-  const appNote =
-    appCfg === null
-      ? "No app setting in DB"
-      : adv.action === "keep"
-        ? `Matches current app setting (${appCfg})`
-        : `App currently set to ${appCfg}`;
+  const dws = adv.daytime_window_stats;
+  const wakeMedStr = dws.wake_median_h !== null ? formatHourClock(dws.wake_median_h) : "—";
+  const bedMedStr = dws.bed_median_h !== null ? formatHourClock(dws.bed_median_h) : "—";
+  const actualRangeVal =
+    dws.wake_median_h !== null && dws.bed_median_h !== null
+      ? `${wakeMedStr}–${bedMedStr}`
+      : adv.daytime_range;
+  const suggestedStr = dws.suggested_range;
+  const rangeSub =
+    suggestedStr && suggestedStr !== adv.daytime_range
+      ? `App: ${adv.daytime_range} · Try ${suggestedStr}`
+      : `Matches app (${adv.daytime_range})`;
+
+  getEl("napHelpPopover").innerHTML = `
+    <h4>Which setting should I use?</h4>
+    <ul>
+      <li><strong>True Naps (${rec}):</strong> Best for accurate <em>wake-window spacing</em>. Stops split naps, short micro-dozes, and post-${escapeHtml(dayStartStr)} morning resettles from shrinking predicted wake windows.</li>
+      <li><strong>Raw / App-Counted (${rawRec}):</strong> Matches Baby Daybook's on-screen <em>&ldquo;Nap X of N&rdquo;</em> counter, which ticks up for every sleep starting inside <code>${escapeHtml(adv.daytime_range)}</code>.</li>
+      <li><strong>Daytime Range (${escapeHtml(adv.daytime_range)} vs actual ${escapeHtml(actualRangeVal)}):</strong>${
+        suggestedStr && suggestedStr !== adv.daytime_range
+          ? ` Shifting the app's daytime range toward <code>${escapeHtml(suggestedStr)}</code> stops morning resettles from being counted as Nap 1 — without inflating Nap count.`
+          : ` Your app's daytime range already aligns closely with actual wake/bedtime median.`
+      }</li>
+    </ul>
+    <p class="nap-pop-note"><strong>Note:</strong> Baby Daybook exports only the current <code>daytime_range</code> and <code>sleep_prediction_nap_count</code> in each <code>.db</code> backup (no setting history log inside a single file), so actual wake/bedtimes above are inferred directly from logged sleeps in the selected range.</p>`;
 
   const typicalRangeTitle = `${rangeLabel} Typical Range (${adv.window_days}d)`;
   const cleanupCount =
-    adv.total_merged_fragments + adv.total_dropped_micro + adv.total_dropped_bedtime;
+    adv.total_dropped_night_continuation +
+    adv.total_merged_fragments +
+    adv.total_dropped_micro +
+    adv.total_dropped_bedtime;
 
   getEl("napPredictorKpis").innerHTML = `
     <div class="mini-stat">
-      <div class="label">Recommended Setting</div>
-      <div class="val" style="color:${isChange ? "#d97706" : "var(--accent)"}">${rec} naps</div>
-      <div class="label">${escapeHtml(appNote)}</div>
+      <div class="label">Daytime Range (App vs Actual)</div>
+      <div class="val" style="color:${suggestedStr && suggestedStr !== adv.daytime_range ? "#d97706" : "var(--accent)"}">${escapeHtml(actualRangeVal)}</div>
+      <div class="label">${escapeHtml(rangeSub)}</div>
     </div>
     <div class="mini-stat">
-      <div class="label">Consolidated vs Raw</div>
+      <div class="label">True vs Raw Avg</div>
       <div class="val">${adv.consolidated_avg} / day</div>
       <div class="label">Raw logged: ${adv.raw_avg} / day</div>
     </div>
     <div class="mini-stat">
       <div class="label">${escapeHtml(typicalRangeTitle)}</div>
       <div class="val">${Math.round(adv.consolidated_p25)}–${Math.round(adv.consolidated_p75)} naps</div>
-      <div class="label">Median ${adv.consolidated_median} · Mode ${adv.consolidated_mode}</div>
+      <div class="label">True med ${adv.consolidated_median} · Raw med ${adv.raw_median}</div>
     </div>
     <div class="mini-stat">
       <div class="label">Naps Cleaned Up</div>
       <div class="val">${cleanupCount}</div>
-      <div class="label">${adv.total_merged_fragments} merged · ${adv.total_dropped_micro} micro · ${adv.total_dropped_bedtime} bedtime</div>
+      <div class="label">${adv.total_dropped_night_continuation} night cont. · ${adv.total_merged_fragments} merged · ${adv.total_dropped_micro} micro · ${adv.total_dropped_bedtime} bedtime</div>
     </div>`;
 
   renderNapSettingDistChart("napProbCanvas", adv.distribution, appCfg, rec);
@@ -360,12 +441,160 @@ function renderNapAdvisorOnly(): void {
   }
 }
 
+function fmtMinDurH(h: number): string {
+  const hrs = Math.floor(h);
+  const mins = Math.round((h - hrs) * 60);
+  if (mins === 60) return `${hrs + 1}h 00m`;
+  return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+}
+
+function renderNightTrainerOnly(): void {
+  const data = state.data;
+  if (!data) return;
+  const nt = data.sleep.night_trainer;
+  const nightsSlice = sliceByRange(nt.nights);
+  const dnSlice = sliceByRange(data.feeding.day_night_daily);
+  const summary = summarizeNightTrainer(nt, nightsSlice, {
+    scope: state.nightScope,
+    targetOverrideH: state.nightTargetOverrideH,
+    dayNightDailySlice: dnSlice,
+  });
+
+  const bannerEl = getEl("nightTrainerBanner");
+  const isStepUp = summary.readiness === "step_up";
+  const isEase = summary.readiness === "ease";
+  bannerEl.classList.toggle("nap-banner-change", isEase);
+
+  const scopeLabel =
+    state.nightScope === "first_stretch" ? "First Stretch (22:00–03:00)" : "Whole Night (22:00–08:00)";
+  const badgeText = isStepUp
+    ? "Ready to Step Up"
+    : isEase
+      ? "Ease / Hold"
+      : "Hold Steady";
+  const overrideNote =
+    state.nightTargetOverrideH !== null
+      ? ` (testing ${fmtMinDurH(state.nightTargetOverrideH)} override)`
+      : "";
+  const wText =
+    summary.est_weight_kg !== null
+      ? `Est. weight ~${summary.est_weight_kg} kg (+${summary.weight_gain_g_day} g/d) caps max unbroken stretch at ~${summary.weight_max_stretch_h}h.`
+      : `Max stretch cap defaulted to ~${summary.weight_max_stretch_h}h.`;
+
+  bannerEl.innerHTML = `
+    <div class="nap-banner-head">
+      <div>
+        <div class="nap-banner-kicker">${escapeHtml(scopeLabel)}${escapeHtml(overrideNote)}</div>
+        <div class="nap-banner-title">Recommended Min Time: ${fmtMinDurH(summary.recommended_min_h)}</div>
+      </div>
+      <span class="insight-badge">${escapeHtml(badgeText)}</span>
+    </div>
+    <p class="nap-banner-reason">${escapeHtml(summary.readiness_reason)} ${escapeHtml(wText)}</p>`;
+
+  const wb = summary.wake_buckets;
+  const medWakeStr =
+    summary.median_pre_feed_wake_min !== null ? `${summary.median_pre_feed_wake_min}m` : "—";
+  const tankSub = `${summary.tank_up_nights}/${summary.total_nights} nights had 20:00–22:20 feed`;
+
+  const paceLabel =
+    summary.readiness === "step_up"
+      ? `+30m every ${summary.projection_step_days}d`
+      : `+15m every ${summary.projection_step_days}d`;
+
+  getEl("nightTrainerKpis").innerHTML = `
+    <div class="mini-stat">
+      <div class="label">Active Min Target</div>
+      <div class="val" style="color:${isStepUp ? "var(--accent)" : isEase ? "#d97706" : "var(--text)"}">${fmtMinDurH(summary.target_min_h)}</div>
+      <div class="label">Recommended: ${fmtMinDurH(summary.recommended_min_h)} · ${escapeHtml(paceLabel)}</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Night Compliance</div>
+      <div class="val">${summary.compliance_pct}%</div>
+      <div class="label">${summary.compliant_feeds}/${summary.total_feeds} feeds &ge; target · avg ${summary.avg_night_feeds}/night</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Pre-Feed Wake Effort</div>
+      <div class="val">Med ${medWakeStr}</div>
+      <div class="night-wake-row">
+        <span class="night-wake-pill">0–5m: ${wb.calm_0_5m}</span>
+        <span class="night-wake-pill">6–20m: ${wb.soothed_6_20m}</span>
+        <span class="night-wake-pill">&gt;20m: ${wb.long_over_20m}</span>
+        <span class="night-wake-pill">Early: ${wb.early_under_target}</span>
+      </div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Weight Cap &amp; Tank-Up</div>
+      <div class="val">Max ~${summary.weight_max_stretch_h}h</div>
+      <div class="label">Pre-22:00 tank-up: ${summary.tank_up_pct}% (${escapeHtml(tankSub)})</div>
+    </div>`;
+
+  renderNightTrainerChart("nightTrainerCanvas", nightsSlice, summary);
+
+  // Lower-priority Daytime <=2h Impact card
+  const di = summary.daytime_impact;
+  const fmtPair = (feeds: number | null, gapH: number | null, count: number) =>
+    count === 0
+      ? `<div class="nc-val">—</div><div class="nc-sub">0 nights</div>`
+      : `<div class="nc-val">${feeds ?? "—"} feeds</div><div class="nc-sub">Avg min gap ${gapH !== null ? fmtMinDurH(gapH) : "—"} (${count} nights)</div>`;
+
+  getEl("nightDayImpactCard").innerHTML = `
+    <h4>Daytime &le;2h Feeding &rarr; Night Impact</h4>
+    <p>Average daytime (08:00–22:00) gaps &le;2h: <strong>${summary.day_under_2h_avg_pct ?? "—"}%</strong> across selected nights.</p>
+    <div class="night-compare-grid">
+      <div class="night-compare-box">
+        <div class="nc-label">High Day (&ge;75% &le;2h)</div>
+        ${fmtPair(di.high_day_avg_night_feeds, di.high_day_avg_min_gap_h, di.high_day_nights)}
+      </div>
+      <div class="night-compare-box">
+        <div class="nc-label">Lower Day (&lt;75% &le;2h)</div>
+        ${fmtPair(di.low_day_avg_night_feeds, di.low_day_avg_min_gap_h, di.low_day_nights)}
+      </div>
+    </div>`;
+
+  // Compact Day vs Night preview + link to Feeding tab
+  const dnp = summary.day_night_preview;
+  getEl("nightDayPreviewCard").innerHTML = `
+    <h4>Day vs Night Feed Balance (${dnp.days}d preview)</h4>
+    <p>Full breakdown by feed count, duration, and weekly shift lives on the Feeding &amp; Pumping tab.</p>
+    <div class="night-compare-grid">
+      <div class="night-compare-box">
+        <div class="nc-label">Day Share</div>
+        <div class="nc-val" style="color:var(--accent)">${dnp.day_share_pct}%</div>
+        <div class="nc-sub">${dnp.day_feeds_avg} feeds/day</div>
+      </div>
+      <div class="night-compare-box">
+        <div class="nc-label">Night Share</div>
+        <div class="nc-val">${(100 - dnp.day_share_pct).toFixed(1)}%</div>
+        <div class="nc-sub">${dnp.night_feeds_avg} feeds/night</div>
+      </div>
+    </div>
+    <button type="button" class="night-jump-btn" id="jumpToFeedingBtn">Open Feeding &amp; Pumping Tab &rarr;</button>`;
+
+  const jumpBtn = document.getElementById("jumpToFeedingBtn");
+  if (jumpBtn) {
+    jumpBtn.addEventListener("click", () => {
+      state.activeTab = "feeding";
+      document
+        .querySelectorAll("#tabNav .tab-btn")
+        .forEach((b) => b.classList.toggle("active", (b as HTMLButtonElement).dataset.tab === "feeding"));
+      document
+        .querySelectorAll(".tab-panel")
+        .forEach((p) => p.classList.toggle("active", p.id === "panel-feeding"));
+      requestAnimationFrame(() => {
+        renderActiveTab();
+        document.getElementById("dayNightCanvas")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    });
+  }
+}
+
 function renderSleepTab(): void {
   const data = state.data;
   if (!data) return;
   const sleepDaily = sliceByRange(data.sleep.daily);
   const milestoneDates = new Set(data.milestones_and_health.moments.map((m) => m.date));
 
+  renderNightTrainerOnly();
   renderNapAdvisorOnly();
 
   renderStackedBarChart(
@@ -1072,12 +1301,33 @@ function bindUI(): void {
     renderFeedingEfficiencyCard();
   });
 
+  document.querySelectorAll<HTMLButtonElement>("#nightScopeSelector .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sc = btn.dataset.scope as NightTrainerScope | undefined;
+      if (!sc) return;
+      state.nightScope = sc;
+      document
+        .querySelectorAll("#nightScopeSelector .seg-btn")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      renderNightTrainerOnly();
+    });
+  });
+
+  const nightTargetSel = getEl("nightTargetSelect") as HTMLSelectElement;
+  nightTargetSel.addEventListener("change", () => {
+    state.nightTargetOverrideH =
+      nightTargetSel.value === "auto" ? null : Number(nightTargetSel.value);
+    renderNightTrainerOnly();
+  });
+
+  const napNightSel = getEl("napNightContGap") as HTMLSelectElement;
   const napGapSel = getEl("napMergeGap") as HTMLSelectElement;
   const napMinSel = getEl("napMinDur") as HTMLSelectElement;
   const napExclChk = getEl("napExclBedtime") as HTMLInputElement;
 
   const updateNapRulesFromDom = () => {
     state.napRules = {
+      night_continuation_gap_min: Number(napNightSel.value) || 0,
       merge_gap_min: Number(napGapSel.value) || 0,
       min_nap_min: Number(napMinSel.value) || 0,
       exclude_bedtime_onset: napExclChk.checked,
@@ -1086,6 +1336,7 @@ function bindUI(): void {
     renderNapAdvisorOnly();
   };
 
+  napNightSel.addEventListener("change", updateNapRulesFromDom);
   napGapSel.addEventListener("change", updateNapRulesFromDom);
   napMinSel.addEventListener("change", updateNapRulesFromDom);
   napExclChk.addEventListener("change", updateNapRulesFromDom);
@@ -1097,6 +1348,7 @@ function bindUI(): void {
   });
   getEl("napPresetRaw").addEventListener("click", () => {
     state.napRules = {
+      night_continuation_gap_min: 0,
       merge_gap_min: 0,
       min_nap_min: 0,
       exclude_bedtime_onset: false,
@@ -1210,20 +1462,60 @@ function bindUI(): void {
   });
 
   window.addEventListener("resize", () => requestAnimationFrame(renderActiveTab));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      void checkForNewerDevDb();
+    }
+  });
+  window.addEventListener("focus", () => {
+    void checkForNewerDevDb();
+  });
+}
+
+let devDbEnabled = false;
+let devDbSignature: string | null = null;
+let devDbSyncInFlight = false;
+let lastDevMetaCheckMs = 0;
+
+async function checkForNewerDevDb(): Promise<void> {
+  if (!devDbEnabled || devDbSyncInFlight || Date.now() - lastDevMetaCheckMs < 10_000) {
+    return;
+  }
+  lastDevMetaCheckMs = Date.now();
+  try {
+    const res = await fetch("/dev-db/meta", { cache: "no-store" });
+    if (!res.ok) return;
+    const meta = (await res.json()) as { file?: string; size?: number; mtimeMs?: number };
+    if (!meta.file || typeof meta.size !== "number" || typeof meta.mtimeMs !== "number") return;
+    const sig = `${meta.file}:${meta.size}:${Math.round(meta.mtimeMs)}`;
+    if (sig !== devDbSignature) {
+      await loadLatestDevDb();
+    }
+  } catch {
+    // Ignore transient network errors during focus check
+  }
 }
 
 async function loadLatestDevDb(): Promise<boolean> {
+  if (devDbSyncInFlight) return false;
+  devDbSyncInFlight = true;
   try {
     const res = await fetch("/dev-db/latest", { cache: "no-store" });
     if (res.ok) {
       const fileName = res.headers.get("X-Db-Filename") || "BabyDaybook.db";
+      const sig = res.headers.get("X-Db-Signature") || fileName;
       const buf = new Uint8Array(await res.arrayBuffer());
       await loadFromBytes(buf, fileName);
+      devDbEnabled = true;
+      devDbSignature = sig;
+      lastDevMetaCheckMs = Date.now();
       getEl("refreshDevDbBtn").hidden = false;
       return true;
     }
   } catch {
     // No dev middleware (e.g. static build)
+  } finally {
+    devDbSyncInFlight = false;
   }
   return false;
 }

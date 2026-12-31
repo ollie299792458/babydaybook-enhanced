@@ -11,6 +11,8 @@ import {
   computeWeightedSlopeGPerDay,
   consolidateDayNaps,
   DEFAULT_NAP_CONSOLIDATION_RULES,
+  estimateWeightMaxStretchH,
+  summarizeNightTrainer,
 } from "../src/analytics";
 import { localTimeMs, splitIntervalByLocalDay } from "../src/time";
 import { estimateWhoPercentile, WHO_BOYS_WEIGHT_KG, whoCurvesSeries } from "../src/who";
@@ -164,13 +166,57 @@ describe("action durations & WHO percentiles", () => {
 
     const noMergeKeepBedtime = consolidateDayNaps(
       episodes,
-      { merge_gap_min: 0, min_nap_min: 0, exclude_bedtime_onset: false },
+      {
+        night_continuation_gap_min: 0,
+        merge_gap_min: 0,
+        min_nap_min: 0,
+        exclude_bedtime_onset: false,
+      },
       21
     );
     expect(noMergeKeepBedtime.consolidated_count).toBe(6);
+    expect(noMergeKeepBedtime.dropped_night_continuation).toBe(0);
     expect(noMergeKeepBedtime.merged_fragments).toBe(0);
     expect(noMergeKeepBedtime.dropped_micro).toBe(0);
     expect(noMergeKeepBedtime.dropped_bedtime).toBe(0);
+
+    // Chained morning night-sleep continuations after prevNightEndMs (08:22)
+    const nightEnd = Date.UTC(2026, 11, 23, 8, 22);
+    const morningEpisodes = [
+      // 08:43-09:41 (21m after 08:22 night sleep end) -> night continuation
+      { start_ms: nightEnd + 21 * 60_000, end_ms: nightEnd + 79 * 60_000, start_h: 8.72, end_h: 9.68, dur_min: 58 },
+      // 09:49-10:19 (8m after previous night continuation end) -> chained night continuation
+      { start_ms: nightEnd + 87 * 60_000, end_ms: nightEnd + 117 * 60_000, start_h: 9.82, end_h: 10.32, dur_min: 30 },
+      // 11:43-12:27 (84m wake window) -> real daytime nap
+      { start_ms: nightEnd + 201 * 60_000, end_ms: nightEnd + 245 * 60_000, start_h: 11.72, end_h: 12.45, dur_min: 44 },
+    ];
+    const withNightRule = consolidateDayNaps(
+      morningEpisodes,
+      DEFAULT_NAP_CONSOLIDATION_RULES,
+      21,
+      nightEnd,
+      8.37
+    );
+    expect(withNightRule.dropped_night_continuation).toBe(2);
+    expect(withNightRule.consolidated_count).toBe(1);
+    expect(withNightRule.actual_wake_h).toBeCloseTo(10.32, 2);
+
+    const withoutNightRule = consolidateDayNaps(
+      morningEpisodes,
+      { ...DEFAULT_NAP_CONSOLIDATION_RULES, night_continuation_gap_min: 0 },
+      21,
+      nightEnd
+    );
+    expect(withoutNightRule.dropped_night_continuation).toBe(0);
+    expect(withoutNightRule.consolidated_count).toBe(2); // first two merge under 20m gap
+  });
+
+  it("caps night stretch duration based on estimated weight", () => {
+    expect(estimateWeightMaxStretchH(5.0)).toBe(5.0);
+    expect(estimateWeightMaxStretchH(6.0)).toBe(7.0);
+    expect(estimateWeightMaxStretchH(6.2)).toBe(7.5);
+    expect(estimateWeightMaxStretchH(8.0)).toBe(10.0);
+    expect(estimateWeightMaxStretchH(null)).toBe(6.0);
   });
 
   it("compares breastfeeding efficiency in early vs recent and custom date modes", () => {
@@ -256,13 +302,19 @@ function createSyntheticDb(SQL: Awaited<ReturnType<typeof initSqlJs>>) {
   );
   for (let d = 0; d < 32; d++) {
     const dayBase = Date.UTC(2025, 0, 1 + d, 0, 0);
-    // Overnight sleep (00:00 -> 07:00) and daytime nap (10:00 -> 11:30)
-    insertAction.run(["sleeping", dayBase, dayBase + 7 * 3_600_000, 7 * 3_600_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
-    insertAction.run(["sleeping", dayBase + 10 * 3_600_000, dayBase + 11.5 * 3_600_000, 1.5 * 3_600_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
-    // Breastfeeding with duration=0 relying on left+right
+    // Overnight sleep (00:00 -> 07:30), morning continuation (08:00 -> 08:40), split daytime nap, and bedtime onset
+    insertAction.run(["sleeping", dayBase, dayBase + 7.5 * 3_600_000, 7.5 * 3_600_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["sleeping", dayBase + 8 * 3_600_000, dayBase + (8 + 40 / 60) * 3_600_000, 40 * 60_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["sleeping", dayBase + 10.5 * 3_600_000, dayBase + 11 * 3_600_000, 30 * 60_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["sleeping", dayBase + (11 + 10 / 60) * 3_600_000, dayBase + 12 * 3_600_000, 50 * 60_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["sleeping", dayBase + 21.25 * 3_600_000, dayBase + 23.75 * 3_600_000, 2.5 * 3_600_000, 0, 0, "", 0, 0, 0, 0, "", "", "u1"]);
+    // Breastfeeding with duration=0 relying on left+right (includes pre-22:00 tank-up and overnight feeds)
     const bfMin = d < 16 ? 24 : 14;
-    insertAction.run(["breastfeeding", dayBase + 8 * 3_600_000, 0, 0, (bfMin / 2) * 60_000, (bfMin / 2) * 60_000, "left", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["breastfeeding", dayBase + 1.5 * 3_600_000, 0, 0, (bfMin / 2) * 60_000, (bfMin / 2) * 60_000, "left", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["breastfeeding", dayBase + 4.75 * 3_600_000, 0, 0, (bfMin / 2) * 60_000, (bfMin / 2) * 60_000, "right", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["breastfeeding", dayBase + 8.8 * 3_600_000, 0, 0, (bfMin / 2) * 60_000, (bfMin / 2) * 60_000, "left", 0, 0, 0, 0, "", "", "u1"]);
     insertAction.run(["breastfeeding", dayBase + 14 * 3_600_000, 0, 0, (bfMin / 2) * 60_000, (bfMin / 2) * 60_000, "right", 0, 0, 0, 0, "", "", "u1"]);
+    insertAction.run(["breastfeeding", dayBase + 21.0 * 3_600_000, 0, 0, (bfMin / 2) * 60_000, (bfMin / 2) * 60_000, "left", 0, 0, 0, 0, "", "", "u1"]);
     // Bottle, diaper, walk, tummy time, vitamin D
     insertAction.run(["bottle", dayBase + 17 * 3_600_000, 0, 0, 0, 0, "", 0, 0, 0, d < 16 ? 20 : 50, "g_bm", "", "u2"]);
     insertAction.run(["diaper_change", dayBase + 9 * 3_600_000, 0, 0, 0, 0, "", 1, d % 2, 0, 0, "", "", "u2"]);
@@ -324,7 +376,19 @@ describe("sql.js integration", () => {
 
       const adv = res.sleep.nap_advisor;
       expect(adv.recommended_nap_count).toBeGreaterThanOrEqual(1);
+      expect(adv.recommended_nap_count).toBeLessThanOrEqual(10);
+      expect(adv.daytime_range.length).toBeGreaterThan(0);
+      expect(adv.raw_recommended_nap_count).toBeGreaterThanOrEqual(adv.recommended_nap_count);
+      expect(adv.daytime_window_stats.wake_median_h).not.toBeNull();
+      expect(adv.daytime_window_stats.wake_median_h!).toBeGreaterThan(6);
+      expect(adv.daytime_window_stats.wake_median_h!).toBeLessThan(11);
+      expect(adv.daytime_window_stats.bed_median_h).not.toBeNull();
+      expect(adv.daytime_window_stats.bed_median_h!).toBeGreaterThan(19);
+      expect(adv.daytime_window_stats.bed_median_h!).toBeLessThan(25);
+      expect(adv.daytime_window_stats.suggested_range).toMatch(/^\d{2}:\d{2}-\d{2}:\d{2}$/);
       expect(adv.distribution.reduce((s, b) => s + b.probability, 0)).toBeCloseTo(1, 2);
+      expect(adv.total_dropped_night_continuation).toBeGreaterThan(0);
+      expect(adv.total_merged_fragments).toBeGreaterThan(0);
 
       const expectedAction = (rec: number, cfg: number | null) =>
         cfg === null ? "set" : rec > cfg ? "raise" : rec < cfg ? "lower" : "keep";
@@ -337,10 +401,21 @@ describe("sql.js integration", () => {
         lastDateIsPartial: adv.last_date_is_partial,
         rules: DEFAULT_NAP_CONSOLIDATION_RULES,
       });
-      expect(adv14Smart.window_days).toBeLessThanOrEqual(adv.window_days);
+      expect(adv14Smart.window_days).toBeLessThan(adv.window_days);
+      expect(adv14Smart.total_dropped_night_continuation).toBeGreaterThan(0);
       expect(adv14Smart.action).toBe(
         expectedAction(adv14Smart.recommended_nap_count, adv14Smart.configured_app_nap_count)
       );
+
+      const adv14NoNightRule = buildNapSettingAdvisor(res.sleep.daily.slice(-14), {
+        configuredAppNapCount: adv.configured_app_nap_count,
+        dayStartHour: adv.day_start_hour,
+        dayEndHour: adv.day_end_hour,
+        lastDate: adv.last_date,
+        lastDateIsPartial: adv.last_date_is_partial,
+        rules: { ...DEFAULT_NAP_CONSOLIDATION_RULES, night_continuation_gap_min: 0 },
+      });
+      expect(adv14Smart.consolidated_avg).toBeLessThan(adv14NoNightRule.consolidated_avg);
 
       const adv14Raw = buildNapSettingAdvisor(res.sleep.daily.slice(-14), {
         configuredAppNapCount: adv.configured_app_nap_count,
@@ -348,12 +423,37 @@ describe("sql.js integration", () => {
         dayEndHour: adv.day_end_hour,
         lastDate: adv.last_date,
         lastDateIsPartial: adv.last_date_is_partial,
-        rules: { merge_gap_min: 0, min_nap_min: 0, exclude_bedtime_onset: false },
+        rules: {
+          night_continuation_gap_min: 0,
+          merge_gap_min: 0,
+          min_nap_min: 0,
+          exclude_bedtime_onset: false,
+        },
       });
       expect(adv14Smart.consolidated_avg).toBeLessThanOrEqual(adv14Raw.consolidated_avg);
       expect(adv14Raw.action).toBe(
         expectedAction(adv14Raw.recommended_nap_count, adv14Raw.configured_app_nap_count)
       );
+
+      const nt = res.sleep.night_trainer;
+      expect(nt.nights.length).toBeGreaterThan(0);
+      expect(nt.est_weight_kg).not.toBeNull();
+      expect(nt.nights.some((n) => n.had_tank_up)).toBe(true);
+
+      const sumWhole = summarizeNightTrainer(nt, nt.nights.slice(-14), {
+        scope: "whole_night",
+        dayNightDailySlice: res.feeding.day_night_daily.slice(-14),
+      });
+      const sumFirst = summarizeNightTrainer(nt, nt.nights.slice(-14), {
+        scope: "first_stretch",
+        dayNightDailySlice: res.feeding.day_night_daily.slice(-14),
+      });
+      expect(sumWhole.recommended_min_h).toBeLessThanOrEqual(sumWhole.weight_max_stretch_h);
+      expect(sumWhole.projection).toHaveLength(21);
+      for (const p of sumWhole.projection) {
+        expect(p.projected_min_h).toBeLessThanOrEqual(p.weight_cap_h);
+      }
+      expect(sumFirst.total_feeds).toBeLessThan(sumWhole.total_feeds);
 
       const json = JSON.stringify(res);
       expect(json.length).toBeGreaterThan(1_000);

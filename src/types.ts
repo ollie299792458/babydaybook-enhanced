@@ -101,6 +101,9 @@ export interface SleepDaily {
   avg_nap_min: number;
   longest_stretch_min: number;
   daytime_sleeps: DaytimeSleepEpisode[];
+  prev_night_end_ms: number | null;
+  prev_night_end_h: number | null;
+  actual_bed_h: number | null;
 }
 
 export interface NapCountBucket {
@@ -110,6 +113,7 @@ export interface NapCountBucket {
 }
 
 export interface NapConsolidationRules {
+  night_continuation_gap_min: number;
   merge_gap_min: number;
   min_nap_min: number;
   exclude_bedtime_onset: boolean;
@@ -120,10 +124,23 @@ export interface ConsolidatedNapDay {
   raw_count: number;
   consolidated_count: number;
   rolling7_consolidated: number;
+  dropped_night_continuation: number;
   merged_fragments: number;
   dropped_micro: number;
   dropped_bedtime: number;
+  actual_wake_h: number | null;
+  actual_bed_h: number | null;
   notes: string[];
+}
+
+export interface DaytimeWindowStats {
+  wake_median_h: number | null;
+  wake_p25_h: number | null;
+  wake_p75_h: number | null;
+  bed_median_h: number | null;
+  bed_p25_h: number | null;
+  bed_p75_h: number | null;
+  suggested_range: string | null;
 }
 
 export type NapSettingRecommendationAction = "keep" | "raise" | "lower" | "set";
@@ -133,6 +150,9 @@ export interface NapSettingAdvisorData {
   configured_app_nap_count: number | null;
   recommended_nap_count: number;
   action: NapSettingRecommendationAction;
+  raw_recommended_nap_count: number;
+  raw_action: NapSettingRecommendationAction;
+  daytime_range: string;
   day_start_hour: number;
   day_end_hour: number;
   last_date: string;
@@ -144,6 +164,10 @@ export interface NapSettingAdvisorData {
   consolidated_p25: number;
   consolidated_p75: number;
   raw_avg: number;
+  raw_median: number;
+  raw_mode: number;
+  daytime_window_stats: DaytimeWindowStats;
+  total_dropped_night_continuation: number;
   total_merged_fragments: number;
   total_dropped_micro: number;
   total_dropped_bedtime: number;
@@ -419,6 +443,88 @@ export interface ActivitiesAndDiapers {
   caregivers: CaregiverSummary[];
 }
 
+export type NightTrainerScope = "whole_night" | "first_stretch";
+
+export interface NightFeedEvent {
+  time: string;
+  hour: number;
+  gap_h: number;
+  pre_feed_wake_min: number | null;
+  is_first_stretch: boolean;
+}
+
+export interface NightTrainerNight {
+  night_date: string;
+  feeds: NightFeedEvent[];
+  had_tank_up: boolean;
+  tank_up_time: string | null;
+  day_feeds_count: number;
+  day_gaps_count: number;
+  day_under_2h_pct: number | null;
+  day_max_gap_h: number | null;
+}
+
+export interface NightTrainerProjectionPoint {
+  date: string;
+  day_offset: number;
+  projected_min_h: number;
+  est_weight_kg: number;
+  weight_cap_h: number;
+}
+
+export interface NightTrainerSummary {
+  scope: NightTrainerScope;
+  target_min_h: number;
+  recommended_min_h: number;
+  readiness: "step_up" | "hold" | "ease";
+  readiness_reason: string;
+  est_weight_kg: number | null;
+  weight_gain_g_day: number;
+  weight_max_stretch_h: number;
+  compliance_pct: number;
+  compliant_feeds: number;
+  total_feeds: number;
+  median_pre_feed_wake_min: number | null;
+  wake_buckets: {
+    calm_0_5m: number;
+    soothed_6_20m: number;
+    long_over_20m: number;
+    early_under_target: number;
+  };
+  tank_up_pct: number;
+  tank_up_nights: number;
+  total_nights: number;
+  avg_min_gap_h: number | null;
+  avg_night_feeds: number;
+  daytime_impact: {
+    high_day_nights: number;
+    high_day_avg_night_feeds: number | null;
+    high_day_avg_min_gap_h: number | null;
+    low_day_nights: number;
+    low_day_avg_night_feeds: number | null;
+    low_day_avg_min_gap_h: number | null;
+  };
+  day_under_2h_avg_pct: number | null;
+  day_night_preview: {
+    days: number;
+    day_feeds_avg: number;
+    night_feeds_avg: number;
+    day_share_pct: number;
+  };
+  projection_step_days: number;
+  projection: NightTrainerProjectionPoint[];
+}
+
+export interface NightTrainerData {
+  night_start_hour: number;
+  night_end_hour: number;
+  est_weight_kg: number | null;
+  weight_gain_g_day: number;
+  last_weight_date: string | null;
+  last_date: string;
+  nights: NightTrainerNight[];
+}
+
 export interface AnalyticsResult {
   meta: BabyMeta;
   kpis: KpiSummary;
@@ -429,6 +535,7 @@ export interface AnalyticsResult {
     daily: SleepDaily[];
     weekly: SleepWeekly[];
     nap_advisor: NapSettingAdvisorData;
+    night_trainer: NightTrainerData;
   };
   feeding: {
     daily: FeedingDaily[];

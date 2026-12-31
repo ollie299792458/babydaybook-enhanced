@@ -112,77 +112,52 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2>App Nap Count Setting Advisor</h2>
-                <p class="card-desc">Recommends what to set Baby Daybook's <em>Nap count</em> to — merging split naps close together, filtering micro-dozes, and excluding early bedtimes.</p>
+                <h2>Night Sleep Trainer (22:00–08:00)</h2>
+                <p class="card-desc">Gradually stretches minimum time between night feeds (no cluster-feed merging — every wake counts), capped by estimated weight and paced by pre-feed settling wakes.</p>
               </div>
-            </div>
-
-            <div class="nap-banner" id="napSettingBanner"></div>
-            <div class="nap-kpi-grid" id="napPredictorKpis"></div>
-
-            <div class="nap-controls">
-              <label class="nap-control-field">
-                <span>Merge gap &le;</span>
-                <select id="napMergeGap" class="select-control">
-                  <option value="0">0 min (Raw / No merge)</option>
-                  <option value="15">15 min</option>
-                  <option value="20" selected>20 min (Smart default)</option>
-                  <option value="30">30 min</option>
-                  <option value="45">45 min</option>
+              <div class="night-header-controls">
+                <div class="segmented" id="nightScopeSelector" role="group" aria-label="Night trainer scope">
+                  <button type="button" class="seg-btn active" data-scope="whole_night">Whole Night (22:00–08:00)</button>
+                  <button type="button" class="seg-btn" data-scope="first_stretch">First Stretch (22:00–03:00)</button>
+                </div>
+                <select id="nightTargetSelect" class="select-control" aria-label="Night minimum feed target">
+                  <option value="auto" selected>Target: Auto (Recommended)</option>
+                  <option value="2">Target: 2h 00m</option>
+                  <option value="2.5">Target: 2h 30m</option>
+                  <option value="3">Target: 3h 00m</option>
+                  <option value="3.5">Target: 3h 30m</option>
+                  <option value="4">Target: 4h 00m</option>
+                  <option value="4.5">Target: 4h 30m</option>
+                  <option value="5">Target: 5h 00m</option>
+                  <option value="5.5">Target: 5h 30m</option>
+                  <option value="6">Target: 6h 00m</option>
                 </select>
-              </label>
-              <label class="nap-control-field">
-                <span>Min nap length</span>
-                <select id="napMinDur" class="select-control">
-                  <option value="0">0 min (All)</option>
-                  <option value="10">10 min</option>
-                  <option value="15" selected>15 min (Smart default)</option>
-                  <option value="20">20 min</option>
-                </select>
-              </label>
-              <label class="nap-checkbox-label">
-                <input type="checkbox" id="napExclBedtime" checked />
-                <span>Exclude bedtime onset (&ge;21:00)</span>
-              </label>
-              <div class="nap-preset-group">
-                <button type="button" id="napPresetSmart" class="nap-preset-btn active">Smart Defaults (20m / 15m)</button>
-                <button type="button" id="napPresetRaw" class="nap-preset-btn">Raw Logged (No Merge)</button>
               </div>
             </div>
 
-            <div class="grid-2" style="margin-top: 14px">
+            <div class="nap-banner" id="nightTrainerBanner"></div>
+            <div class="nap-kpi-grid" id="nightTrainerKpis"></div>
+
+            <div class="card-header" style="margin-top: 6px; margin-bottom: 8px">
               <div>
-                <div class="card-header" style="margin-bottom: 8px">
-                  <div>
-                    <h3>Consolidated Nap Count Distribution</h3>
-                    <p class="card-desc">Share of full days in the selected date range; green = recommended setting, orange outline = current app setting.</p>
-                  </div>
-                </div>
-                <div class="canvas-wrap">
-                  <canvas id="napProbCanvas"></canvas>
-                </div>
+                <h3>Night Min Feed Interval: History &amp; 21-Day Projection</h3>
+                <p class="card-desc">Past nights (left of divider) plus live forward projection (right, not saved). Red dot below axis marks a missed 20:00–22:20 tank-up feed.</p>
               </div>
-              <div>
-                <div class="card-header" style="margin-bottom: 8px">
-                  <div>
-                    <h3>Daily Consolidated vs Raw Nap Count</h3>
-                    <p class="card-desc">Green bars = consolidated naps, slate dots = raw logged sleeps, amber line = 7d consolidated avg.</p>
-                  </div>
-                </div>
-                <div class="canvas-wrap">
-                  <canvas id="napTrendCanvas"></canvas>
-                </div>
+              <div class="legend-inline">
+                <span><i class="dot" style="background:#2E9E6B"></i>Met Target</span>
+                <span><i class="dot" style="background:#D97706"></i>Short Gap</span>
+                <span><i class="line-swatch" style="background:#3B82F6"></i>Median Gap</span>
+                <span><i class="line-swatch" style="background:#2E9E6B"></i>21d Projection</span>
+                <span><i class="line-swatch" style="background:#64748B"></i>Weight Cap</span>
               </div>
             </div>
+            <div class="canvas-wrap medium">
+              <canvas id="nightTrainerCanvas"></canvas>
+            </div>
 
-            <div class="nap-cleanup-section" id="napCleanupWrap">
-              <div class="card-header" style="margin-bottom: 8px">
-                <div>
-                  <h3>Recent Split &amp; Filtered Naps</h3>
-                  <p class="card-desc">Days where close sleeps were merged, micro-naps dropped, or late bedtime onsets excluded.</p>
-                </div>
-              </div>
-              <div id="napCleanupTable"></div>
+            <div class="night-daytime-footer">
+              <div class="night-sub-card" id="nightDayImpactCard"></div>
+              <div class="night-sub-card" id="nightDayPreviewCard"></div>
             </div>
           </div>
 
@@ -225,6 +200,98 @@
               <div class="canvas-wrap">
                 <canvas id="sleepWeeklyCanvas"></canvas>
               </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>App Nap Count Setting Advisor</h2>
+                <p class="card-desc">Side-by-side view of <strong>True Naps</strong> (for wake-window spacing) and <strong>Raw / App-Counted Naps</strong> (what Baby Daybook's counter sees inside its daytime range).</p>
+              </div>
+              <div class="nap-help-wrap" tabindex="0">
+                <button type="button" class="nap-help-btn" aria-describedby="napHelpPopover">
+                  &#9432; True vs Raw &amp; Daytime Range
+                </button>
+                <div class="nap-popover" id="napHelpPopover" role="tooltip"></div>
+              </div>
+            </div>
+
+            <div class="nap-dual-banner" id="napSettingBanner"></div>
+            <div class="nap-kpi-grid" id="napPredictorKpis"></div>
+
+            <div class="nap-controls">
+              <label class="nap-control-field">
+                <span>Night cont. &le;</span>
+                <select id="napNightContGap" class="select-control">
+                  <option value="0">0 min (Off)</option>
+                  <option value="20">20 min</option>
+                  <option value="30" selected>30 min (Smart default)</option>
+                  <option value="45">45 min</option>
+                </select>
+              </label>
+              <label class="nap-control-field">
+                <span>Merge gap &le;</span>
+                <select id="napMergeGap" class="select-control">
+                  <option value="0">0 min (Raw / No merge)</option>
+                  <option value="15">15 min</option>
+                  <option value="20" selected>20 min (Smart default)</option>
+                  <option value="30">30 min</option>
+                  <option value="45">45 min</option>
+                </select>
+              </label>
+              <label class="nap-control-field">
+                <span>Min nap length</span>
+                <select id="napMinDur" class="select-control">
+                  <option value="0">0 min (All)</option>
+                  <option value="10">10 min</option>
+                  <option value="15" selected>15 min (Smart default)</option>
+                  <option value="20">20 min</option>
+                </select>
+              </label>
+              <label class="nap-checkbox-label">
+                <input type="checkbox" id="napExclBedtime" checked />
+                <span id="napExclBedtimeLabel">Exclude bedtime onset</span>
+              </label>
+              <div class="nap-preset-group">
+                <button type="button" id="napPresetSmart" class="nap-preset-btn active">Smart Defaults (30m / 20m / 15m)</button>
+                <button type="button" id="napPresetRaw" class="nap-preset-btn">Raw Logged (No Merge)</button>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-top: 14px">
+              <div>
+                <div class="card-header" style="margin-bottom: 8px">
+                  <div>
+                    <h3>Consolidated Nap Count Distribution</h3>
+                    <p class="card-desc">Share of full days in the selected date range; green = recommended setting, orange outline = current app setting.</p>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="napProbCanvas"></canvas>
+                </div>
+              </div>
+              <div>
+                <div class="card-header" style="margin-bottom: 8px">
+                  <div>
+                    <h3>Daily Consolidated vs Raw Nap Count</h3>
+                    <p class="card-desc">Green bars = consolidated naps, slate dots = raw logged sleeps, amber line = 7d consolidated avg.</p>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="napTrendCanvas"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="nap-cleanup-section" id="napCleanupWrap">
+              <div class="card-header" style="margin-bottom: 8px">
+                <div>
+                  <h3>Recent Split &amp; Filtered Naps</h3>
+                  <p class="card-desc">Days where close sleeps were merged, micro-naps dropped, or late bedtime onsets excluded.</p>
+                </div>
+              </div>
+              <div id="napCleanupTable"></div>
             </div>
           </div>
         </section>

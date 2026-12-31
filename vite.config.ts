@@ -5,22 +5,28 @@ import { defineConfig, loadEnv, type Plugin } from "vite";
 function localDbPlugin(backupDir: string): Plugin {
   const dataDir = path.resolve(__dirname, "data");
 
-  function sortNewestDbFiles(dir: string): Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> {
+  function extractBackupDateKey(name: string): string {
+    const m = /(\d{8})/.exec(name);
+    return m ? m[1] : "";
+  }
+
+  function sortNewestDbFiles(dir: string): Array<{ name: string; fullPath: string; dateKey: string; mtimeMs: number; size: number }> {
     if (!dir || !fs.existsSync(dir)) return [];
-    const entries: Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> = [];
+    const entries: Array<{ name: string; fullPath: string; dateKey: string; mtimeMs: number; size: number }> = [];
     for (const name of fs.readdirSync(dir)) {
       if (!name.endsWith(".db")) continue;
       const fullPath = path.join(dir, name);
       try {
         const st = fs.statSync(fullPath);
         if (st.isFile()) {
-          entries.push({ name, fullPath, mtimeMs: st.mtimeMs, size: st.size });
+          entries.push({ name, fullPath, dateKey: extractBackupDateKey(name), mtimeMs: st.mtimeMs, size: st.size });
         }
       } catch {
         // Ignore transient unreadable files
       }
     }
     return entries.sort((a, b) => {
+      if (a.dateKey !== b.dateKey) return b.dateKey.localeCompare(a.dateKey);
       if (Math.abs(b.mtimeMs - a.mtimeMs) > 1000) return b.mtimeMs - a.mtimeMs;
       return b.name.localeCompare(a.name);
     });
@@ -75,6 +81,28 @@ function localDbPlugin(backupDir: string): Plugin {
           return;
         }
 
+        if (url === "/dev-db/meta") {
+          syncLatestFromBackupDir();
+          const newest = sortNewestDbFiles(dataDir)[0];
+          if (!newest) {
+            res.statusCode = 404;
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.end(JSON.stringify({ error: "No local .db backup found in data/" }));
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.end(
+            JSON.stringify({
+              file: newest.name,
+              size: newest.size,
+              mtimeMs: Math.round(newest.mtimeMs),
+            })
+          );
+          return;
+        }
+
         if (url === "/dev-db/latest" || url.startsWith("/dev-db/file/")) {
           if (url === "/dev-db/latest") {
             syncLatestFromBackupDir();
@@ -93,10 +121,12 @@ function localDbPlugin(backupDir: string): Plugin {
           }
 
           const fullPath = path.join(dataDir, requested);
+          const stat = fs.statSync(fullPath);
           const buf = fs.readFileSync(fullPath);
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/octet-stream");
           res.setHeader("X-Db-Filename", requested);
+          res.setHeader("X-Db-Signature", `${requested}:${stat.size}:${Math.round(stat.mtimeMs)}`);
           res.setHeader("Cache-Control", "no-store");
           res.end(buf);
           return;

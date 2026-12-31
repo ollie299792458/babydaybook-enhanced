@@ -36,6 +36,12 @@ import type {
   NapCountBucket,
   NapSettingAdvisorData,
   NapSettingRecommendationAction,
+  NightFeedEvent,
+  NightTrainerData,
+  NightTrainerNight,
+  NightTrainerProjectionPoint,
+  NightTrainerScope,
+  NightTrainerSummary,
   SleepDaily,
   SleepWeekly,
   TummyDaily,
@@ -127,15 +133,16 @@ function quantile(sortedVals: number[], q: number): number {
 }
 
 export const DEFAULT_NAP_CONSOLIDATION_RULES: NapConsolidationRules = {
+  night_continuation_gap_min: 30,
   merge_gap_min: 20,
   min_nap_min: 15,
   exclude_bedtime_onset: true,
 };
 
-function formatHourClock(hourDec: number): string {
-  const clamped = Math.max(0, Math.min(23.99, hourDec));
-  const totMin = Math.round(clamped * 60);
-  const hh = Math.floor(totMin / 60) % 24;
+export function formatHourClock(hourDec: number): string {
+  const normalized = ((hourDec % 24) + 24) % 24;
+  const totMin = Math.round(normalized * 60) % 1440;
+  const hh = Math.floor(totMin / 60);
   const mm = totMin % 60;
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
@@ -143,27 +150,66 @@ function formatHourClock(hourDec: number): string {
 export function consolidateDayNaps(
   episodes: DaytimeSleepEpisode[],
   rules: NapConsolidationRules,
-  dayEndHour: number
+  dayEndHour: number,
+  prevNightEndMs: number | null = null,
+  prevNightEndH: number | null = null
 ): {
   raw_count: number;
   consolidated_count: number;
+  dropped_night_continuation: number;
   merged_fragments: number;
   dropped_micro: number;
   dropped_bedtime: number;
+  actual_wake_h: number | null;
   notes: string[];
 } {
   if (!episodes.length) {
     return {
       raw_count: 0,
       consolidated_count: 0,
+      dropped_night_continuation: 0,
       merged_fragments: 0,
       dropped_micro: 0,
       dropped_bedtime: 0,
+      actual_wake_h: prevNightEndH !== null ? round2(prevNightEndH) : null,
       notes: [],
     };
   }
 
   const sorted = [...episodes].sort((a, b) => a.start_ms - b.start_ms);
+  const notes: string[] = [];
+
+  // Pass 1: exclude morning continuations of overnight sleep
+  let droppedNightContinuation = 0;
+  let nightAnchorEndMs = prevNightEndMs;
+  let actualWakeH = prevNightEndH;
+  let inMorningChain = true;
+  const daytimeEpisodes: DaytimeSleepEpisode[] = [];
+
+  for (const ep of sorted) {
+    if (
+      inMorningChain &&
+      rules.night_continuation_gap_min > 0 &&
+      nightAnchorEndMs !== null
+    ) {
+      const gapMin = (ep.start_ms - nightAnchorEndMs) / 60_000;
+      if (gapMin <= rules.night_continuation_gap_min) {
+        droppedNightContinuation += 1;
+        notes.push(
+          `Night cont. ${formatHourClock(ep.start_h)} (${Math.round(ep.dur_min)}m, ${Math.max(0, Math.round(gapMin))}m wake)`
+        );
+        nightAnchorEndMs = Math.max(nightAnchorEndMs, ep.end_ms);
+        if (ep.end_h < 13) {
+          actualWakeH = actualWakeH !== null ? Math.max(actualWakeH, ep.end_h) : ep.end_h;
+        }
+        continue;
+      }
+    }
+    inMorningChain = false;
+    daytimeEpisodes.push(ep);
+  }
+
+  // Pass 2: merge split naps close together, then drop bedtime onset / micro-naps
   interface Cluster {
     start_ms: number;
     end_ms: number;
@@ -176,7 +222,7 @@ export function consolidateDayNaps(
   const clusters: Cluster[] = [];
   let mergedFragments = 0;
 
-  for (const ep of sorted) {
+  for (const ep of daytimeEpisodes) {
     const prev = clusters[clusters.length - 1];
     if (prev) {
       const gapMin = (ep.start_ms - prev.end_ms) / 60_000;
@@ -199,7 +245,6 @@ export function consolidateDayNaps(
     });
   }
 
-  const notes: string[] = [];
   for (const c of clusters) {
     if (c.durs.length === 2) {
       notes.push(`Merged ${c.durs[0]}m + ${c.durs[1]}m (${c.gaps[0]}m gap)`);
@@ -231,9 +276,11 @@ export function consolidateDayNaps(
   return {
     raw_count: sorted.length,
     consolidated_count: consolidatedCount,
+    dropped_night_continuation: droppedNightContinuation,
     merged_fragments: mergedFragments,
     dropped_micro: droppedMicro,
     dropped_bedtime: droppedBedtime,
+    actual_wake_h: actualWakeH !== null ? round2(actualWakeH) : null,
     notes,
   };
 }
@@ -245,14 +292,81 @@ function median(vals: number[]): number {
   return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+function computeCountSummary(
+  counts: number[],
+  configured: number | null
+): {
+  avg: number;
+  med: number;
+  mode: number;
+  p25: number;
+  p75: number;
+  rec: number;
+  action: NapSettingRecommendationAction;
+  distribution: NapCountBucket[];
+} {
+  const n = counts.length;
+  const sorted = [...counts].sort((a, b) => a - b);
+  const avg = n ? round1(counts.reduce((s, x) => s + x, 0) / n) : 0;
+  const rawMed = n ? median(counts) : 0;
+  const med = round1(rawMed);
+  const p25 = sorted.length ? round1(quantile(sorted, 0.25)) : 0;
+  const p75 = sorted.length ? round1(quantile(sorted, 0.75)) : 0;
+
+  const freqMap = new Map<number, number>();
+  for (const c of counts) {
+    freqMap.set(c, (freqMap.get(c) || 0) + 1);
+  }
+  const distribution: NapCountBucket[] = [...freqMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([nap_count, days]) => ({
+      nap_count,
+      probability: n > 0 ? round4(days / n) : 0,
+      days,
+    }));
+
+  let mode = n ? counts[0] : 0;
+  let bestFreq = -1;
+  for (const b of distribution) {
+    if (
+      b.days! > bestFreq ||
+      (b.days === bestFreq && Math.abs(b.nap_count - avg) < Math.abs(mode - avg))
+    ) {
+      bestFreq = b.days!;
+      mode = b.nap_count;
+    }
+  }
+
+  let rec = configured ?? 0;
+  if (n > 0) {
+    const frac = rawMed - Math.floor(rawMed);
+    if (Math.abs(frac - 0.5) < 1e-6) {
+      const lo = Math.floor(rawMed);
+      const hi = Math.ceil(rawMed);
+      rec = Math.abs(avg - hi) < Math.abs(avg - lo) ? hi : lo;
+    } else {
+      rec = Math.round(rawMed);
+    }
+  }
+
+  let action: NapSettingRecommendationAction = "keep";
+  if (configured === null) action = "set";
+  else if (rec > configured) action = "raise";
+  else if (rec < configured) action = "lower";
+
+  return { avg, med, mode, p25, p75, rec, action, distribution };
+}
+
 /**
  * Builds the App Nap Count Setting Advisor over `dailyRows`, consolidating
- * split/clustered naps, micro-dozes, and late bedtime sleeps.
+ * split/clustered naps, micro-dozes, and late bedtime sleeps, while comparing
+ * both True (consolidated) and Raw (app-counted) nap counts against `daytime_range`.
  */
 export function buildNapSettingAdvisor(
   dailyRows: SleepDaily[],
   opts: {
     configuredAppNapCount: number | null;
+    daytimeRange?: string;
     dayStartHour: number;
     dayEndHour: number;
     lastDate: string;
@@ -267,11 +381,20 @@ export function buildNapSettingAdvisor(
     lastDate,
     lastDateIsPartial,
   } = opts;
+  const daytimeRange =
+    opts.daytimeRange || `${formatHourClock(dayStartHour)}-${formatHourClock(dayEndHour)}`;
   const rules = opts.rules ?? DEFAULT_NAP_CONSOLIDATION_RULES;
 
   const baseDays = dailyRows.map((d) => ({
     date: d.date,
-    ...consolidateDayNaps(d.daytime_sleeps, rules, dayEndHour),
+    actual_bed_h: d.actual_bed_h,
+    ...consolidateDayNaps(
+      d.daytime_sleeps,
+      rules,
+      dayEndHour,
+      d.prev_night_end_ms,
+      d.prev_night_end_h
+    ),
   }));
 
   const consolidatedDaily: ConsolidatedNapDay[] = baseDays.map((row, idx) => {
@@ -291,67 +414,31 @@ export function buildNapSettingAdvisor(
     (d) => d.raw_count > 0 && !(lastDateIsPartial && d.date === lastDate)
   );
   const windowDays = fullDays.length;
-  const consCounts = fullDays.map((d) => d.consolidated_count);
-  const rawCounts = fullDays.map((d) => d.raw_count);
-  const sortedCons = [...consCounts].sort((a, b) => a - b);
+  const consStats = computeCountSummary(
+    fullDays.map((d) => d.consolidated_count),
+    configuredAppNapCount
+  );
+  const rawStats = computeCountSummary(
+    fullDays.map((d) => d.raw_count),
+    configuredAppNapCount
+  );
 
-  const consolidatedAvg = consCounts.length
-    ? round1(consCounts.reduce((s, x) => s + x, 0) / consCounts.length)
-    : 0;
-  const rawAvg = rawCounts.length
-    ? round1(rawCounts.reduce((s, x) => s + x, 0) / rawCounts.length)
-    : 0;
-  const rawMed = consCounts.length ? median(consCounts) : 0;
-  const consolidatedMedian = round1(rawMed);
-  const consolidatedP25 = sortedCons.length ? round1(quantile(sortedCons, 0.25)) : 0;
-  const consolidatedP75 = sortedCons.length ? round1(quantile(sortedCons, 0.75)) : 0;
+  const wakeSorted = fullDays
+    .map((d) => d.actual_wake_h)
+    .filter((x): x is number => x !== null)
+    .sort((a, b) => a - b);
+  const bedSorted = fullDays
+    .map((d) => d.actual_bed_h)
+    .filter((x): x is number => x !== null)
+    .sort((a, b) => a - b);
 
-  const freqMap = new Map<number, number>();
-  for (const c of consCounts) {
-    freqMap.set(c, (freqMap.get(c) || 0) + 1);
-  }
-  const distribution: NapCountBucket[] = [...freqMap.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([nap_count, days]) => ({
-      nap_count,
-      probability: windowDays > 0 ? round4(days / windowDays) : 0,
-      days,
-    }));
-
-  let consolidatedMode = consCounts.length ? consCounts[0] : 0;
-  let bestFreq = -1;
-  for (const b of distribution) {
-    if (
-      b.days! > bestFreq ||
-      (b.days === bestFreq &&
-        Math.abs(b.nap_count - consolidatedAvg) < Math.abs(consolidatedMode - consolidatedAvg))
-    ) {
-      bestFreq = b.days!;
-      consolidatedMode = b.nap_count;
-    }
-  }
-
-  let recommendedNapCount = configuredAppNapCount ?? 0;
-  if (consCounts.length > 0) {
-    const frac = rawMed - Math.floor(rawMed);
-    if (Math.abs(frac - 0.5) < 1e-6) {
-      const lo = Math.floor(rawMed);
-      const hi = Math.ceil(rawMed);
-      recommendedNapCount =
-        Math.abs(consolidatedAvg - hi) < Math.abs(consolidatedAvg - lo) ? hi : lo;
-    } else {
-      recommendedNapCount = Math.round(rawMed);
-    }
-  }
-
-  let action: NapSettingRecommendationAction = "keep";
-  if (configuredAppNapCount === null) {
-    action = "set";
-  } else if (recommendedNapCount > configuredAppNapCount) {
-    action = "raise";
-  } else if (recommendedNapCount < configuredAppNapCount) {
-    action = "lower";
-  }
+  const wakeMed = wakeSorted.length ? round2(median(wakeSorted)) : null;
+  const bedMed = bedSorted.length ? round2(median(bedSorted)) : null;
+  const roundHalfHour = (h: number): string => formatHourClock(Math.round(h * 2) / 2);
+  const suggestedRange =
+    wakeMed !== null && bedMed !== null
+      ? `${roundHalfHour(wakeMed)}-${roundHalfHour(bedMed)}`
+      : null;
 
   let recent7Avg: number | null = null;
   let prior7Avg: number | null = null;
@@ -366,10 +453,12 @@ export function buildNapSettingAdvisor(
     }
   }
 
+  let totalDroppedNightContinuation = 0;
   let totalMergedFragments = 0;
   let totalDroppedMicro = 0;
   let totalDroppedBedtime = 0;
   for (const d of fullDays) {
+    totalDroppedNightContinuation += d.dropped_night_continuation;
     totalMergedFragments += d.merged_fragments;
     totalDroppedMicro += d.dropped_micro;
     totalDroppedBedtime += d.dropped_bedtime;
@@ -377,32 +466,50 @@ export function buildNapSettingAdvisor(
 
   const recentCleanupExamples = [...fullDays]
     .reverse()
-    .filter((d) => d.merged_fragments + d.dropped_micro + d.dropped_bedtime > 0)
+    .filter(
+      (d) =>
+        d.dropped_night_continuation + d.merged_fragments + d.dropped_micro + d.dropped_bedtime > 0
+    )
     .slice(0, 6);
 
   return {
     rules: { ...rules },
     configured_app_nap_count: configuredAppNapCount,
-    recommended_nap_count: recommendedNapCount,
-    action,
+    recommended_nap_count: consStats.rec,
+    action: consStats.action,
+    raw_recommended_nap_count: rawStats.rec,
+    raw_action: rawStats.action,
+    daytime_range: daytimeRange,
     day_start_hour: dayStartHour,
     day_end_hour: dayEndHour,
     last_date: lastDate,
     last_date_is_partial: lastDateIsPartial,
     window_days: windowDays,
-    consolidated_avg: consolidatedAvg,
-    consolidated_median: consolidatedMedian,
-    consolidated_mode: consolidatedMode,
-    consolidated_p25: consolidatedP25,
-    consolidated_p75: consolidatedP75,
-    raw_avg: rawAvg,
+    consolidated_avg: consStats.avg,
+    consolidated_median: consStats.med,
+    consolidated_mode: consStats.mode,
+    consolidated_p25: consStats.p25,
+    consolidated_p75: consStats.p75,
+    raw_avg: rawStats.avg,
+    raw_median: rawStats.med,
+    raw_mode: rawStats.mode,
+    daytime_window_stats: {
+      wake_median_h: wakeMed,
+      wake_p25_h: wakeSorted.length ? round2(quantile(wakeSorted, 0.25)) : null,
+      wake_p75_h: wakeSorted.length ? round2(quantile(wakeSorted, 0.75)) : null,
+      bed_median_h: bedMed,
+      bed_p25_h: bedSorted.length ? round2(quantile(bedSorted, 0.25)) : null,
+      bed_p75_h: bedSorted.length ? round2(quantile(bedSorted, 0.75)) : null,
+      suggested_range: suggestedRange,
+    },
+    total_dropped_night_continuation: totalDroppedNightContinuation,
     total_merged_fragments: totalMergedFragments,
     total_dropped_micro: totalDroppedMicro,
     total_dropped_bedtime: totalDroppedBedtime,
     recent7_avg: recent7Avg,
     prior7_avg: prior7Avg,
     trend_delta: trendDelta,
-    distribution,
+    distribution: consStats.distribution,
     daily: consolidatedDaily,
     recent_cleanup_examples: recentCleanupExamples,
   };
@@ -412,6 +519,264 @@ function overlapMinutes(aStart: number, aEnd: number, bStart: number, bEnd: numb
   const lo = Math.max(aStart, bStart);
   const hi = Math.min(aEnd, bEnd);
   return Math.max(0, (hi - lo) / 60_000);
+}
+
+function roundToQuarterHour(h: number): number {
+  return Math.round(h * 4) / 4;
+}
+
+/**
+ * Heuristic upper limit on unbroken night stretch (hours) based on estimated weight (kg).
+ * Roughly ~5h at 5.0 kg, scaling by +2h per kg (capped between 3h and 10h).
+ */
+export function estimateWeightMaxStretchH(weightKg: number | null): number {
+  if (weightKg === null || !Number.isFinite(weightKg) || weightKg <= 0) return 6.0;
+  const raw = 5.0 + (weightKg - 5.0) * 2.0;
+  return roundToQuarterHour(Math.max(3.0, Math.min(10.0, raw)));
+}
+
+/**
+ * Summarizes Night Sleep Trainer compliance, pre-feed wake effort, recommended
+ * minimum night feed interval, daytime <=2h impact, and 21-day forward projection.
+ */
+export function summarizeNightTrainer(
+  data: NightTrainerData,
+  nightsSlice: NightTrainerNight[],
+  opts: {
+    scope: NightTrainerScope;
+    targetOverrideH?: number | null;
+    dayNightDailySlice?: DayNightFeedDaily[];
+  }
+): NightTrainerSummary {
+  const { scope } = opts;
+  const weightMaxStretchH = estimateWeightMaxStretchH(data.est_weight_kg);
+
+  const scopedNights = nightsSlice
+    .map((n) => {
+      const feeds =
+        scope === "first_stretch" ? n.feeds.filter((f) => f.is_first_stretch) : n.feeds;
+      const minGapH = feeds.length ? Math.min(...feeds.map((f) => f.gap_h)) : null;
+      return { night: n, feeds, minGapH };
+    })
+    .filter((x) => x.feeds.length > 0);
+
+  const recent7 = scopedNights.slice(-7);
+  const recent3 = scopedNights.slice(-3);
+
+  const latest = scopedNights.length ? scopedNights[scopedNights.length - 1] : null;
+  const recentMinGaps = recent7
+    .map((x) => x.minGapH)
+    .filter((g): g is number => g !== null);
+  const recentMinSorted = [...recentMinGaps].sort((a, b) => a - b);
+  const latestAchieved =
+    latest && latest.minGapH !== null ? roundToQuarterHour(latest.minGapH) : 2.5;
+  const recentP75 = recentMinSorted.length
+    ? roundToQuarterHour(quantile(recentMinSorted, 0.75))
+    : 2.5;
+  const anchorH = Math.max(2.5, Math.min(weightMaxStretchH, Math.max(latestAchieved, recentP75)));
+
+  const latestWakes = latest
+    ? latest.feeds.map((f) => f.pre_feed_wake_min).filter((w): w is number => w !== null)
+    : [];
+  const fallbackWakes = recent3
+    .flatMap((x) => x.feeds)
+    .map((f) => f.pre_feed_wake_min)
+    .filter((w): w is number => w !== null);
+  const activeWakes = latestWakes.length ? latestWakes : fallbackWakes;
+  const activeMaxWake = activeWakes.length ? Math.max(...activeWakes) : null;
+
+  const fmtGapLabel = (h: number): string => {
+    const hrs = Math.floor(h);
+    const mins = Math.round((h - hrs) * 60);
+    if (mins === 60) return `${hrs + 1}h 00m`;
+    return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+  };
+
+  let readiness: NightTrainerSummary["readiness"] = "hold";
+  let readinessReason = `Holding at ${fmtGapLabel(anchorH)} while wakes settle.`;
+  let recommendedMinH = anchorH;
+
+  if (activeMaxWake === null || activeMaxWake <= 10) {
+    if (anchorH + 0.25 <= weightMaxStretchH) {
+      readiness = "step_up";
+      recommendedMinH = roundToQuarterHour(Math.min(weightMaxStretchH, anchorH + 0.25));
+      const latestText = latest && latest.minGapH !== null ? fmtGapLabel(latest.minGapH) : fmtGapLabel(anchorH);
+      readinessReason = `Latest night hit ${latestText} with calm wakes (≤10m) — pushing to ${fmtGapLabel(recommendedMinH)}.`;
+    } else {
+      readiness = "hold";
+      recommendedMinH = weightMaxStretchH;
+      readinessReason = `Reached current estimated weight cap (~${weightMaxStretchH}h).`;
+    }
+  } else if (activeMaxWake <= 25) {
+    readiness = "hold";
+    recommendedMinH = anchorH;
+    readinessReason = `Latest night needed ${activeMaxWake}m settling — holding at ${fmtGapLabel(recommendedMinH)} until wakes calm.`;
+  } else {
+    readiness = "ease";
+    recommendedMinH = Math.max(2.5, roundToQuarterHour(anchorH - 0.25));
+    readinessReason = `Long pre-feed settling (${activeMaxWake}m) on latest night — easing to ${fmtGapLabel(recommendedMinH)} until calm.`;
+  }
+
+  recommendedMinH = roundToQuarterHour(Math.max(2.5, Math.min(weightMaxStretchH, recommendedMinH)));
+  const targetMinH =
+    opts.targetOverrideH !== null && opts.targetOverrideH !== undefined
+      ? opts.targetOverrideH
+      : recommendedMinH;
+
+  // Compliance & pre-feed wake breakdown over the entire selected slice
+  const allFeeds = scopedNights.flatMap((x) => x.feeds);
+  const totalFeeds = allFeeds.length;
+  const compliantFeeds = allFeeds.filter((f) => f.gap_h >= targetMinH - 1e-6).length;
+  const compliancePct = totalFeeds > 0 ? round1((compliantFeeds / totalFeeds) * 100) : 0;
+
+  const allWakes = allFeeds
+    .map((f) => f.pre_feed_wake_min)
+    .filter((w): w is number => w !== null);
+  const medianPreFeedWakeMin = allWakes.length ? Math.round(median(allWakes)) : null;
+
+  let calm_0_5m = 0;
+  let soothed_6_20m = 0;
+  let long_over_20m = 0;
+  let early_under_target = 0;
+  for (const f of allFeeds) {
+    if (f.gap_h < targetMinH - 1e-6) {
+      early_under_target += 1;
+    } else if (f.pre_feed_wake_min !== null) {
+      if (f.pre_feed_wake_min <= 5) calm_0_5m += 1;
+      else if (f.pre_feed_wake_min <= 20) soothed_6_20m += 1;
+      else long_over_20m += 1;
+    } else {
+      calm_0_5m += 1;
+    }
+  }
+
+  const tankUpNights = nightsSlice.filter((n) => n.had_tank_up).length;
+  const totalNights = nightsSlice.length;
+  const tankUpPct = totalNights > 0 ? round1((tankUpNights / totalNights) * 100) : 0;
+
+  const allMinGaps = scopedNights
+    .map((x) => x.minGapH)
+    .filter((g): g is number => g !== null);
+  const avgMinGapH = allMinGaps.length
+    ? round2(allMinGaps.reduce((s, x) => s + x, 0) / allMinGaps.length)
+    : null;
+  const avgNightFeeds = scopedNights.length
+    ? round1(totalFeeds / scopedNights.length)
+    : 0;
+
+  // Daytime <=2h compliance -> Night impact comparison
+  const highDay = scopedNights.filter(
+    (x) => x.night.day_under_2h_pct !== null && x.night.day_under_2h_pct >= 75
+  );
+  const lowDay = scopedNights.filter(
+    (x) => x.night.day_under_2h_pct !== null && x.night.day_under_2h_pct < 75
+  );
+  const avgOf = (arr: number[]): number | null =>
+    arr.length ? round2(arr.reduce((s, x) => s + x, 0) / arr.length) : null;
+
+  const dayPctVals = nightsSlice
+    .map((n) => n.day_under_2h_pct)
+    .filter((v): v is number => v !== null);
+  const dayUnder2hAvgPct = dayPctVals.length
+    ? round1(dayPctVals.reduce((s, x) => s + x, 0) / dayPctVals.length)
+    : null;
+
+  // Day vs Night feed share preview
+  const dnSlice = opts.dayNightDailySlice || [];
+  let dnDaySum = 0;
+  let dnNightSum = 0;
+  for (const d of dnSlice) {
+    dnDaySum += d.day_feeds;
+    dnNightSum += d.night_feeds;
+  }
+  const dnDays = dnSlice.length;
+  const dnTot = dnDaySum + dnNightSum;
+  const dayNightPreview = {
+    days: dnDays,
+    day_feeds_avg: dnDays ? round1(dnDaySum / dnDays) : 0,
+    night_feeds_avg: dnDays ? round1(dnNightSum / dnDays) : 0,
+    day_share_pct: dnTot > 0 ? round1((dnDaySum / dnTot) * 100) : 0,
+  };
+
+  // Forward 21-day live projection (aggressive pace when wakes are calm, capped by weight)
+  let projectionStepDays = 2;
+  let projectionStepH = 0.5;
+  let initialHoldDays = 0;
+  if (readiness === "hold") {
+    projectionStepDays = 2;
+    projectionStepH = 0.25;
+    initialHoldDays = 1;
+  } else if (readiness === "ease") {
+    projectionStepDays = 4;
+    projectionStepH = 0.25;
+    initialHoldDays = 3;
+  }
+
+  const projection: NightTrainerProjectionPoint[] = [];
+  const startWeight = data.est_weight_kg ?? 5.5;
+  let projVal = targetMinH;
+  let daysSinceStep = 0;
+
+  for (let dayOffset = 1; dayOffset <= 21; dayOffset++) {
+    const estW = round2(startWeight + (dayOffset * data.weight_gain_g_day) / 1000);
+    const capH = estimateWeightMaxStretchH(estW);
+    if (dayOffset > initialHoldDays) {
+      daysSinceStep += 1;
+      if (daysSinceStep >= projectionStepDays) {
+        projVal = roundToQuarterHour(Math.min(capH, projVal + projectionStepH));
+        daysSinceStep = 0;
+      }
+    }
+    projection.push({
+      date: addCalendarDays(data.last_date, dayOffset),
+      day_offset: dayOffset,
+      projected_min_h: Math.min(capH, projVal),
+      est_weight_kg: estW,
+      weight_cap_h: capH,
+    });
+  }
+
+  return {
+    scope,
+    target_min_h: targetMinH,
+    recommended_min_h: recommendedMinH,
+    readiness,
+    readiness_reason: readinessReason,
+    est_weight_kg: data.est_weight_kg,
+    weight_gain_g_day: data.weight_gain_g_day,
+    weight_max_stretch_h: weightMaxStretchH,
+    compliance_pct: compliancePct,
+    compliant_feeds: compliantFeeds,
+    total_feeds: totalFeeds,
+    median_pre_feed_wake_min: medianPreFeedWakeMin,
+    wake_buckets: {
+      calm_0_5m,
+      soothed_6_20m,
+      long_over_20m,
+      early_under_target,
+    },
+    tank_up_pct: tankUpPct,
+    tank_up_nights: tankUpNights,
+    total_nights: totalNights,
+    avg_min_gap_h: avgMinGapH,
+    avg_night_feeds: avgNightFeeds,
+    daytime_impact: {
+      high_day_nights: highDay.length,
+      high_day_avg_night_feeds: avgOf(highDay.map((x) => x.feeds.length)),
+      high_day_avg_min_gap_h: avgOf(
+        highDay.map((x) => x.minGapH).filter((g): g is number => g !== null)
+      ),
+      low_day_nights: lowDay.length,
+      low_day_avg_night_feeds: avgOf(lowDay.map((x) => x.feeds.length)),
+      low_day_avg_min_gap_h: avgOf(
+        lowDay.map((x) => x.minGapH).filter((g): g is number => g !== null)
+      ),
+    },
+    day_under_2h_avg_pct: dayUnder2hAvgPct,
+    day_night_preview: dayNightPreview,
+    projection_step_days: projectionStepDays,
+    projection,
+  };
 }
 
 export const WEIGHT_ERROR_KG: Record<WeightSource, number> = {
@@ -724,6 +1089,9 @@ export function computeAnalyticsFromDb(
   const sleepNapCount = new Map<string, number>();
   const sleepNapDurs = new Map<string, number[]>();
   const sleepDaytimeEpisodes = new Map<string, DaytimeSleepEpisode[]>();
+  const morningNightEndByDate = new Map<string, number>();
+  const morningNightEndHByDate = new Map<string, number>();
+  const eveningBedtimeByDate = new Map<string, number>();
   const sleepLongestByDate = new Map<string, number>();
   const sleepIntervals: Array<[number, number]> = [];
 
@@ -893,12 +1261,28 @@ export function computeAnalyticsFromDb(
           };
         }
 
+        const sleepStartH = lp.hour + lp.minute / 60;
+        const sleepMidH = sleepStartH + stretchMin / 60 / 2;
+        const dayEndHDec = dayWin.endH + dayWin.endM / 60;
+        if (
+          sleepStartH >= dayEndHDec - 2 &&
+          (sleepStartH >= dayEndHDec || sleepMidH >= dayEndHDec) &&
+          !eveningBedtimeByDate.has(dStr)
+        ) {
+          eveningBedtimeByDate.set(dStr, round4(sleepStartH));
+        } else if (sleepStartH < 3) {
+          const prevD = addCalendarDays(dStr, -1);
+          if (!eveningBedtimeByDate.has(prevD)) {
+            eveningBedtimeByDate.set(prevD, round4(24 + sleepStartH));
+          }
+        }
+
         if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) {
           incMap(sleepNapCount, dStr, 1);
           const list = sleepNapDurs.get(dStr);
           if (list) list.push(stretchMin);
           else sleepNapDurs.set(dStr, [stretchMin]);
-          const startHourDec = lp.hour + lp.minute / 60;
+          const startHourDec = sleepStartH;
           const endHourDec = startHourDec + stretchMin / 60;
           const ep: DaytimeSleepEpisode = {
             start_ms: startMs,
@@ -910,6 +1294,12 @@ export function computeAnalyticsFromDb(
           const epList = sleepDaytimeEpisodes.get(dStr);
           if (epList) epList.push(ep);
           else sleepDaytimeEpisodes.set(dStr, [ep]);
+        } else if (endLp.hour < 12) {
+          const prevEnd = morningNightEndByDate.get(wakeDate) || 0;
+          if (effEndMs > prevEnd) {
+            morningNightEndByDate.set(wakeDate, effEndMs);
+            morningNightEndHByDate.set(wakeDate, round4(endLp.hour + endLp.minute / 60));
+          }
         }
 
         for (const seg of splitIntervalByLocalDay(startMs, effEndMs, tzName)) {
@@ -1153,6 +1543,9 @@ export function computeAnalyticsFromDb(
       daytime_sleeps: [...(sleepDaytimeEpisodes.get(dStr) || [])].sort(
         (a, b) => a.start_ms - b.start_ms
       ),
+      prev_night_end_ms: morningNightEndByDate.get(dStr) ?? null,
+      prev_night_end_h: morningNightEndHByDate.get(dStr) ?? null,
+      actual_bed_h: eveningBedtimeByDate.get(dStr) ?? null,
     };
   });
 
@@ -1163,6 +1556,7 @@ export function computeAnalyticsFromDb(
   const lastDateIsPartial = effLastHour < dayEndHour - 0.5;
   const napAdvisor = buildNapSettingAdvisor(sleepDaily, {
     configuredAppNapCount,
+    daytimeRange,
     dayStartHour,
     dayEndHour,
     lastDate,
@@ -1602,6 +1996,115 @@ export function computeAnalyticsFromDb(
 
   const latestWeight = weightPts.length ? weightPts[weightPts.length - 1] : null;
   const birthWeight = weightPts.length ? weightPts[0] : null;
+
+  // Build Night Sleep Trainer raw history (22:00-08:00, NO cluster-feed merging)
+  const rawGainGDay = weightAssessment.weighted_recent_g_day ?? 20;
+  const nightGainGDay = round1(Math.max(10, Math.min(35, rawGainGDay)));
+  let estWeightKg: number | null = null;
+  if (latestWeight) {
+    const daysSinceWeigh = Math.max(0, diffCalendarDays(latestWeight.date, lastDate));
+    estWeightKg = round2(latestWeight.value + (daysSinceWeigh * nightGainGDay) / 1000);
+  }
+
+  const ntNightFeeds = new Map<string, NightFeedEvent[]>();
+  const ntTankUp = new Map<string, string>();
+  const ntDayFeedsCount = new Map<string, number>();
+  const ntDayGapsCount = new Map<string, number>();
+  const ntDayUnder2hCount = new Map<string, number>();
+  const ntDayMaxGapH = new Map<string, number>();
+  let ntSleepIdx = 0;
+
+  for (let i = 0; i < feedTimestamps.length; i++) {
+    const curMs = feedTimestamps[i];
+    const lp = getLocalParts(curMs, tzName);
+    const dStr = lp.dateStr;
+    const h = lp.hour + lp.minute / 60;
+
+    // Pre-22:00 tank-up (20:00-22:00)
+    if (h >= 20 && h < 22) {
+      ntTankUp.set(dStr, lp.timeStr);
+    }
+
+    if (i === 0) continue;
+    const prevMs = feedTimestamps[i - 1];
+    const gapMin = (curMs - prevMs) / 60_000;
+    if (gapMin <= 0 || gapMin > 720) continue;
+    const gapH = round2(gapMin / 60);
+
+    const prevLp = getLocalParts(prevMs, tzName);
+    const prevH = prevLp.hour + prevLp.minute / 60;
+
+    // Advance sleep pointer to latest sleep ending <= curMs
+    while (
+      ntSleepIdx + 1 < sleepIntervals.length &&
+      sleepIntervals[ntSleepIdx + 1][1] <= curMs
+    ) {
+      ntSleepIdx += 1;
+    }
+    let preFeedWakeMin: number | null = null;
+    if (sleepIntervals[ntSleepIdx] && sleepIntervals[ntSleepIdx][1] <= curMs) {
+      const wakeMin = (curMs - sleepIntervals[ntSleepIdx][1]) / 60_000;
+      if (wakeMin >= 0 && wakeMin <= 90) {
+        preFeedWakeMin = Math.round(wakeMin);
+      }
+    }
+
+    // Treat an initial 22:00-22:20 feed following a daytime (<22:00) feed as the bedtime tank-up
+    if (h >= 22 && h <= 22.34 && prevLp.dateStr === dStr && prevH < 22) {
+      ntTankUp.set(dStr, lp.timeStr);
+      continue;
+    }
+
+    if (h >= 22 || h < 8) {
+      const nightDate = h < 8 ? addCalendarDays(dStr, -1) : dStr;
+      let arr = ntNightFeeds.get(nightDate);
+      if (!arr) {
+        arr = [];
+        ntNightFeeds.set(nightDate, arr);
+      }
+      const isFirstStretch = h >= 22 || h < 3 || arr.length === 0;
+      arr.push({
+        time: lp.timeStr,
+        hour: round2(h),
+        gap_h: gapH,
+        pre_feed_wake_min: preFeedWakeMin,
+        is_first_stretch: isFirstStretch,
+      });
+    } else {
+      incMap(ntDayFeedsCount, dStr, 1);
+      incMap(ntDayGapsCount, dStr, 1);
+      if (gapMin <= 125) incMap(ntDayUnder2hCount, dStr, 1);
+      const prevMax = ntDayMaxGapH.get(dStr) || 0;
+      if (gapH > prevMax) ntDayMaxGapH.set(dStr, gapH);
+    }
+  }
+
+  const nightTrainerNights: NightTrainerNight[] = dateStrs
+    .filter((d) => ntNightFeeds.has(d))
+    .map((d) => {
+      const dayGaps = ntDayGapsCount.get(d) || 0;
+      const dayUnder2h = ntDayUnder2hCount.get(d) || 0;
+      return {
+        night_date: d,
+        feeds: ntNightFeeds.get(d) || [],
+        had_tank_up: ntTankUp.has(d),
+        tank_up_time: ntTankUp.get(d) ?? null,
+        day_feeds_count: ntDayFeedsCount.get(d) || 0,
+        day_gaps_count: dayGaps,
+        day_under_2h_pct: dayGaps > 0 ? round1((dayUnder2h / dayGaps) * 100) : null,
+        day_max_gap_h: ntDayMaxGapH.has(d) ? round2(ntDayMaxGapH.get(d)!) : null,
+      };
+    });
+
+  const nightTrainer: NightTrainerData = {
+    night_start_hour: 22,
+    night_end_hour: 8,
+    est_weight_kg: estWeightKg,
+    weight_gain_g_day: nightGainGDay,
+    last_weight_date: latestWeight ? latestWeight.date : null,
+    last_date: lastDate,
+    nights: nightTrainerNights,
+  };
   let recentGainGDay: number | null = null;
   let recentGainErrorGDay: number | null = null;
   let recentGainLabel = "Latest weigh-in trend";
@@ -1733,6 +2236,7 @@ export function computeAnalyticsFromDb(
       daily: sleepDaily,
       weekly: sleepWeekly,
       nap_advisor: napAdvisor,
+      night_trainer: nightTrainer,
     },
     feeding: {
       daily: feedingDaily,

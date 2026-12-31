@@ -12,6 +12,8 @@ import type {
   GrowthMetricKey,
   GrowthPoint,
   NapCountBucket,
+  NightTrainerNight,
+  NightTrainerSummary,
   SleepDaily,
   WeightGainInterval,
 } from "./types";
@@ -1375,6 +1377,7 @@ export function renderNapCountTrendChart(
     const idx = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
     const r = rows[idx];
     const diffParts: string[] = [];
+    if (r.dropped_night_continuation) diffParts.push(`${r.dropped_night_continuation} night cont.`);
     if (r.merged_fragments) diffParts.push(`${r.merged_fragments} merged`);
     if (r.dropped_micro) diffParts.push(`${r.dropped_micro} micro`);
     if (r.dropped_bedtime) diffParts.push(`${r.dropped_bedtime} bedtime`);
@@ -1382,5 +1385,249 @@ export function renderNapCountTrendChart(
       <div>Consolidated naps: ${r.consolidated_count}</div>
       <div>Raw logged sleeps: ${r.raw_count}${diffParts.length ? ` (${diffParts.join(", ")})` : ""}</div>
       <div>7-day consolidated avg: ${r.rolling7_consolidated.toFixed(1)} naps/day</div>`;
+  });
+}
+
+function fmtHoursMin(h: number): string {
+  const hrs = Math.floor(h);
+  const mins = Math.round((h - hrs) * 60);
+  if (mins === 60) return `${hrs + 1}h 00m`;
+  return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+}
+
+export function renderNightTrainerChart(
+  canvasId: string,
+  nights: NightTrainerNight[],
+  summary: NightTrainerSummary
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+
+  const scoped = nights
+    .map((n) => {
+      const feeds =
+        summary.scope === "first_stretch" ? n.feeds.filter((f) => f.is_first_stretch) : n.feeds;
+      if (!feeds.length) return null;
+      const gaps = feeds.map((f) => f.gap_h).sort((a, b) => a - b);
+      const mid = Math.floor(gaps.length / 2);
+      const medGap = gaps.length % 2 !== 0 ? gaps[mid] : (gaps[mid - 1] + gaps[mid]) / 2;
+      const wakes = feeds
+        .map((f) => f.pre_feed_wake_min)
+        .filter((x): x is number => x !== null);
+      return {
+        night: n,
+        feeds,
+        minGap: gaps[0],
+        medGap,
+        maxWake: wakes.length ? Math.max(...wakes) : null,
+        wakes,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  if (!scoped.length) {
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No night feed data in selected date range", w / 2, h / 2);
+    attachHover(canvas, () => null);
+    return;
+  }
+
+  const proj = summary.projection;
+  const pad = { left: 46, right: 18, top: 26, bottom: 36 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const histShare = 0.68;
+  const histW = plotW * histShare;
+  const projX0 = pad.left + histW;
+  const projW = plotW - histW;
+
+  const maxVal = Math.max(
+    summary.weight_max_stretch_h,
+    summary.target_min_h,
+    ...scoped.map((x) => Math.max(x.minGap, x.medGap)),
+    ...proj.map((p) => Math.max(p.projected_min_h, p.weight_cap_h))
+  );
+  const maxY = Math.ceil(maxVal + 0.75);
+  const yOf = (val: number) => pad.top + plotH - (val / maxY) * plotH;
+
+  // Grid & Y labels
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  const stepY = maxY <= 6 ? 1 : 2;
+  for (let v = 0; v <= maxY; v += stepY) {
+    const y = yOf(v);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${v}h`, pad.left - 6, y + 4);
+  }
+
+  // Subtle shaded projection region
+  ctx.fillStyle = "rgba(46, 158, 107, 0.06)";
+  ctx.fillRect(projX0, pad.top, projW, plotH);
+
+  // Target horizontal dashed line
+  const yTarget = yOf(summary.target_min_h);
+  ctx.save();
+  ctx.strokeStyle = "#2E9E6B";
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(pad.left, yTarget);
+  ctx.lineTo(projX0, yTarget);
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = "#2E9E6B";
+  ctx.font = "10.5px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(`Target ${fmtHoursMin(summary.target_min_h)}`, pad.left + 6, yTarget - 5);
+
+  // Historical bars (min gap) & median gap line
+  const histSlotW = histW / scoped.length;
+  const barW = Math.max(2, Math.min(18, histSlotW * 0.58));
+  const labelEvery = Math.max(1, Math.ceil(scoped.length / 6));
+
+  scoped.forEach((s, idx) => {
+    const cx = pad.left + idx * histSlotW + histSlotW / 2;
+    const x = cx - barW / 2;
+    const yMin = yOf(s.minGap);
+    const barH = pad.top + plotH - yMin;
+    const meets = s.minGap >= summary.target_min_h - 1e-6;
+
+    ctx.fillStyle = meets ? "rgba(46, 158, 107, 0.62)" : "rgba(217, 119, 6, 0.58)";
+    if (barH > 0) {
+      ctx.beginPath();
+      ctx.roundRect(x, yMin, barW, barH, [3, 3, 0, 0]);
+      ctx.fill();
+    }
+
+    // Small marker below axis for missed pre-22:00 tank-up
+    if (!s.night.had_tank_up) {
+      ctx.fillStyle = "#ef4444";
+      ctx.beginPath();
+      ctx.arc(cx, pad.top + plotH + 4, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (idx % labelEvery === 0 || idx === scoped.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(s.night.night_date.slice(5), cx, pad.top + plotH + 19);
+    }
+  });
+
+  // Historical median gap line
+  ctx.strokeStyle = "#3B82F6";
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  scoped.forEach((s, idx) => {
+    const cx = pad.left + idx * histSlotW + histSlotW / 2;
+    const yMed = yOf(s.medGap);
+    if (idx === 0) ctx.moveTo(cx, yMed);
+    else ctx.lineTo(cx, yMed);
+  });
+  ctx.stroke();
+
+  // Today divider
+  ctx.save();
+  ctx.strokeStyle = cssVar("--border");
+  ctx.setLineDash([4, 3]);
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(projX0, pad.top);
+  ctx.lineTo(projX0, pad.top + plotH);
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "10px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("Today → +21d", projX0, pad.top - 7);
+
+  // Forward projection line & weight cap line
+  const projSlotW = projW / Math.max(1, proj.length);
+  if (proj.length > 0) {
+    // Weight cap ceiling
+    ctx.save();
+    ctx.strokeStyle = "#64748B";
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    proj.forEach((p, idx) => {
+      const px = projX0 + idx * projSlotW + projSlotW / 2;
+      const py = yOf(p.weight_cap_h);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+    const lastProj = proj[proj.length - 1];
+    ctx.fillStyle = "#64748B";
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(`Weight cap (~${lastProj.weight_cap_h}h)`, pad.left + plotW - 2, yOf(lastProj.weight_cap_h) - 5);
+
+    // Projected min target
+    ctx.save();
+    ctx.strokeStyle = "#2E9E6B";
+    ctx.setLineDash([6, 3]);
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(projX0, yTarget);
+    proj.forEach((p, idx) => {
+      const px = projX0 + idx * projSlotW + projSlotW / 2;
+      const py = yOf(p.projected_min_h);
+      ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // End dot + X labels
+    const endX = projX0 + (proj.length - 1) * projSlotW + projSlotW / 2;
+    const endY = yOf(lastProj.projected_min_h);
+    ctx.fillStyle = "#2E9E6B";
+    ctx.beginPath();
+    ctx.arc(endX, endY, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "center";
+    const midIdx = Math.floor(proj.length / 2);
+    ctx.fillText(proj[midIdx].date.slice(5), projX0 + midIdx * projSlotW + projSlotW / 2, pad.top + plotH + 19);
+    ctx.fillText(lastProj.date.slice(5), endX, pad.top + plotH + 19);
+  }
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    if (mx < projX0) {
+      const idx = Math.min(scoped.length - 1, Math.max(0, Math.floor((mx - pad.left) / histSlotW)));
+      const s = scoped[idx];
+      const wakeStr = s.wakes.length ? s.wakes.map((x) => `${x}m`).join(", ") : "—";
+      const tankStr = s.night.had_tank_up
+        ? `Yes (${s.night.tank_up_time})`
+        : "Missed pre-22:00 tank-up";
+      const dayStr =
+        s.night.day_under_2h_pct !== null ? `${s.night.day_under_2h_pct}%` : "—";
+      return `<strong>Night of ${s.night.night_date}</strong>
+        <div>Min gap: ${fmtHoursMin(s.minGap)} · Median: ${fmtHoursMin(s.medGap)}</div>
+        <div>Feeds (${summary.scope === "first_stretch" ? "first stretch" : "whole night"}): ${s.feeds.length}</div>
+        <div>Pre-feed wakes: ${wakeStr}</div>
+        <div>Tank-up (20:00–22:20): ${escapeHtml(tankStr)}</div>
+        <div>Prior day ≤2h gaps: ${dayStr}</div>`;
+    } else {
+      if (!proj.length) return null;
+      const idx = Math.min(proj.length - 1, Math.max(0, Math.floor((mx - projX0) / projSlotW)));
+      const p = proj[idx];
+      return `<strong>Projected: ${p.date} (+${p.day_offset}d)</strong>
+        <div>Target min interval: ${fmtHoursMin(p.projected_min_h)}</div>
+        <div>Est. weight: ~${p.est_weight_kg} kg (cap ${p.weight_cap_h}h)</div>`;
+    }
   });
 }
