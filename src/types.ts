@@ -251,8 +251,10 @@ export interface BreastPreferenceDaily {
   avg_right_latch_min: number | null;
   pump_left_ml: number;
   pump_right_ml: number;
+  pump_both_ml: number;
   pump_left_sessions: number;
   pump_right_sessions: number;
+  pump_both_sessions: number;
 }
 
 export interface BreastPreferenceWeekly {
@@ -272,6 +274,8 @@ export interface BreastPreferenceWeekly {
   avg_right_latch_min: number | null;
   short_left_count: number;
   short_left_pct: number;
+  short_right_count: number;
+  short_right_pct: number;
   pump_left_ml: number;
   pump_right_ml: number;
 }
@@ -286,18 +290,22 @@ export interface BreastPreferencePeriodStat {
   left_only_count: number;
   right_only_count: number;
   both_count: number;
+  left_only_pct: number;
   right_only_pct: number;
   avg_left_latch_min: number | null;
   avg_right_latch_min: number | null;
   short_left_count: number;
+  short_right_count: number;
 }
 
 export interface BreastPreferencePumpSummary {
   has_side_data: boolean;
   left_ml: number;
   right_ml: number;
+  both_ml: number;
   left_sessions: number;
   right_sessions: number;
+  both_sessions: number;
   left_share_pct: number | null;
   right_share_pct: number | null;
   avg_left_ml: number | null;
@@ -315,12 +323,14 @@ export interface BreastPreferenceSummary {
   left_only_count: number;
   right_only_count: number;
   both_count: number;
+  left_only_pct: number;
   right_only_pct: number;
   avg_left_latch_min: number | null;
   avg_right_latch_min: number | null;
   short_left_count: number;
   short_left_pct: number;
   short_right_count: number;
+  short_right_pct: number;
   dominant_side: "right" | "left" | "balanced";
   severity: BreastPreferenceSeverity;
   trend: BreastPreferenceTrend;
@@ -334,6 +344,7 @@ export interface BreastPreferenceSummary {
 
 export interface BreastPreferenceData {
   short_latch_threshold_min: number;
+  last_date_is_partial: boolean;
   daily: BreastPreferenceDaily[];
   weekly: BreastPreferenceWeekly[];
   sessions: BreastPreferenceSession[];
@@ -579,6 +590,9 @@ export interface NightFeedEvent {
 
 export interface NightTrainerNight {
   night_date: string;
+  bedtime_h: number | null;
+  bedtime_time: string | null;
+  pre_bed_feeds_count: number;
   feeds: NightFeedEvent[];
   had_tank_up: boolean;
   tank_up_time: string | null;
@@ -619,6 +633,9 @@ export interface NightTrainerSummary {
   tank_up_nights: number;
   total_nights: number;
   avg_min_gap_h: number | null;
+  avg_max_gap_h: number | null;
+  latest_min_gap_h: number | null;
+  latest_max_gap_h: number | null;
   avg_night_feeds: number;
   daytime_impact: {
     high_day_nights: number;

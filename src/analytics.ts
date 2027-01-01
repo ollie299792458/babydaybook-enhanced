@@ -149,22 +149,27 @@ function computeRightShareSlopePerWeek(rows: BreastPreferenceDaily[]): number | 
 export function summarizeBreastPreference(
   daily: BreastPreferenceDaily[],
   sessions: BreastPreferenceSession[],
-  trendSourceDaily?: BreastPreferenceDaily[]
+  trendSourceDaily?: BreastPreferenceDaily[],
+  lastDateIsPartial = true
 ): BreastPreferenceSummary {
   let leftMin = 0;
   let rightMin = 0;
   let pumpLeftMl = 0;
   let pumpRightMl = 0;
+  let pumpBothMl = 0;
   let pumpLeftSessions = 0;
   let pumpRightSessions = 0;
+  let pumpBothSessions = 0;
 
   for (const d of daily) {
     leftMin += d.left_min;
     rightMin += d.right_min;
     pumpLeftMl += d.pump_left_ml;
     pumpRightMl += d.pump_right_ml;
+    pumpBothMl += d.pump_both_ml;
     pumpLeftSessions += d.pump_left_sessions;
     pumpRightSessions += d.pump_right_sessions;
+    pumpBothSessions += d.pump_both_sessions;
   }
 
   let leftSessions = 0;
@@ -189,6 +194,7 @@ export function summarizeBreastPreference(
       leftLatches: number;
       rightLatches: number;
       shortLeft: number;
+      shortRight: number;
     }
   >();
   for (const pd of BP_PERIOD_DEFS) {
@@ -202,6 +208,7 @@ export function summarizeBreastPreference(
       leftLatches: 0,
       rightLatches: 0,
       shortLeft: 0,
+      shortRight: 0,
     });
   }
 
@@ -232,6 +239,7 @@ export function summarizeBreastPreference(
       if (s.left_min > 0) bucket.leftLatches += 1;
       if (s.right_min > 0) bucket.rightLatches += 1;
       if (s.short_left_latch) bucket.shortLeft += 1;
+      if (s.short_right_latch) bucket.shortRight += 1;
     }
   }
 
@@ -239,10 +247,11 @@ export function summarizeBreastPreference(
   const rightSharePct = totalMin > 0 ? round1((rightMin / totalMin) * 100) : 50;
   const leftSharePct = totalMin > 0 ? round1(100 - rightSharePct) : 50;
   const totalSessions = sessions.length;
+  const leftOnlyPct = totalSessions > 0 ? round1((leftOnlyCount / totalSessions) * 100) : 0;
   const rightOnlyPct = totalSessions > 0 ? round1((rightOnlyCount / totalSessions) * 100) : 0;
 
   const source = trendSourceDaily ?? daily;
-  const fullSource = source.length > 7 ? source.slice(0, -1) : source;
+  const fullSource = lastDateIsPartial && source.length > 7 ? source.slice(0, -1) : source;
   const recent7Rows = fullSource.slice(-7);
   const prior7Rows = fullSource.length > 7 ? fullSource.slice(-14, -7) : [];
   const last14Rows = fullSource.slice(-14);
@@ -263,12 +272,9 @@ export function summarizeBreastPreference(
     dominance < 55 ? "balanced" : dominance < 62 ? "mild" : dominance < 70 ? "moderate" : "strong";
 
   let trend: BreastPreferenceTrend = "insufficient";
-  if (delta7dPts !== null) {
-    if (dominantSide === "left" && (recent7RightPct ?? 50) < 50) {
-      trend = delta7dPts <= -2.5 ? "worsening" : delta7dPts >= 2.5 ? "improving" : "stable";
-    } else {
-      trend = delta7dPts >= 2.5 ? "worsening" : delta7dPts <= -2.5 ? "improving" : "stable";
-    }
+  if (recent7RightPct !== null && prior7RightPct !== null) {
+    const distDelta = round1(Math.abs(recent7RightPct - 50) - Math.abs(prior7RightPct - 50));
+    trend = distDelta >= 2.5 ? "worsening" : distDelta <= -2.5 ? "improving" : "stable";
   }
 
   const periods: BreastPreferencePeriodStat[] = BP_PERIOD_DEFS.map((pd) => {
@@ -284,10 +290,12 @@ export function summarizeBreastPreference(
       left_only_count: b.leftOnly,
       right_only_count: b.rightOnly,
       both_count: b.both,
+      left_only_pct: b.feeds > 0 ? round1((b.leftOnly / b.feeds) * 100) : 0,
       right_only_pct: b.feeds > 0 ? round1((b.rightOnly / b.feeds) * 100) : 0,
       avg_left_latch_min: b.leftLatches > 0 ? round1(b.leftMin / b.leftLatches) : null,
       avg_right_latch_min: b.rightLatches > 0 ? round1(b.rightMin / b.rightLatches) : null,
       short_left_count: b.shortLeft,
+      short_right_count: b.shortRight,
     };
   });
 
@@ -307,12 +315,14 @@ export function summarizeBreastPreference(
     left_only_count: leftOnlyCount,
     right_only_count: rightOnlyCount,
     both_count: bothCount,
+    left_only_pct: leftOnlyPct,
     right_only_pct: rightOnlyPct,
     avg_left_latch_min: leftSessions > 0 ? round1(leftLatchSum / leftSessions) : null,
     avg_right_latch_min: rightSessions > 0 ? round1(rightLatchSum / rightSessions) : null,
     short_left_count: shortLeftCount,
     short_left_pct: leftSessions > 0 ? round1((shortLeftCount / leftSessions) * 100) : 0,
     short_right_count: shortRightCount,
+    short_right_pct: rightSessions > 0 ? round1((shortRightCount / rightSessions) * 100) : 0,
     dominant_side: dominantSide,
     severity,
     trend,
@@ -325,8 +335,10 @@ export function summarizeBreastPreference(
       has_side_data: hasPumpSideData,
       left_ml: round1(pumpLeftMl),
       right_ml: round1(pumpRightMl),
+      both_ml: round1(pumpBothMl),
       left_sessions: pumpLeftSessions,
       right_sessions: pumpRightSessions,
+      both_sessions: pumpBothSessions,
       left_share_pct: pumpLeftShare,
       right_share_pct: pumpRightShare,
       avg_left_ml: pumpLeftSessions > 0 ? round1(pumpLeftMl / pumpLeftSessions) : null,
@@ -797,7 +809,8 @@ export function summarizeNightTrainer(
       const feeds =
         scope === "first_stretch" ? n.feeds.filter((f) => f.is_first_stretch) : n.feeds;
       const minGapH = feeds.length ? Math.min(...feeds.map((f) => f.gap_h)) : null;
-      return { night: n, feeds, minGapH };
+      const maxGapH = feeds.length ? Math.max(...feeds.map((f) => f.gap_h)) : null;
+      return { night: n, feeds, minGapH, maxGapH };
     })
     .filter((x) => x.feeds.length > 0);
 
@@ -901,6 +914,14 @@ export function summarizeNightTrainer(
   const avgMinGapH = allMinGaps.length
     ? round2(allMinGaps.reduce((s, x) => s + x, 0) / allMinGaps.length)
     : null;
+  const allMaxGaps = scopedNights
+    .map((x) => x.maxGapH)
+    .filter((g): g is number => g !== null);
+  const avgMaxGapH = allMaxGaps.length
+    ? round2(allMaxGaps.reduce((s, x) => s + x, 0) / allMaxGaps.length)
+    : null;
+  const latestMinGapH = latest?.minGapH ?? null;
+  const latestMaxGapH = latest?.maxGapH ?? null;
   const avgNightFeeds = scopedNights.length
     ? round1(totalFeeds / scopedNights.length)
     : 0;
@@ -1000,6 +1021,9 @@ export function summarizeNightTrainer(
     tank_up_nights: tankUpNights,
     total_nights: totalNights,
     avg_min_gap_h: avgMinGapH,
+    avg_max_gap_h: avgMaxGapH,
+    latest_min_gap_h: latestMinGapH,
+    latest_max_gap_h: latestMaxGapH,
     avg_night_feeds: avgNightFeeds,
     daytime_impact: {
       high_day_nights: highDay.length,
@@ -1371,8 +1395,10 @@ export function computeAnalyticsFromDb(
   const pumpMl = new Map<string, number>();
   const pumpLeftMl = new Map<string, number>();
   const pumpRightMl = new Map<string, number>();
+  const pumpBothMl = new Map<string, number>();
   const pumpLeftSessions = new Map<string, number>();
   const pumpRightSessions = new Map<string, number>();
+  const pumpBothSessions = new Map<string, number>();
 
   const feedTimestamps: number[] = [];
 
@@ -1599,7 +1625,7 @@ export function computeAnalyticsFromDb(
       incMap(bfRightMin, dStr, rMin);
       incMap(bfTotalMin, dStr, totMin);
 
-      const feedType: BreastPreferenceFeedType =
+      const feedType: BreastPreferenceFeedType | null =
         lMin > 0 && rMin > 0
           ? "both"
           : lMin > 0
@@ -1610,7 +1636,9 @@ export function computeAnalyticsFromDb(
           ? "left_only"
           : rawSide === "right" || rawSide === "r"
           ? "right_only"
-          : "both";
+          : rawSide === "both"
+          ? "both"
+          : null;
       const period: BreastPreferencePeriodKey =
         lp.hour >= 8 && lp.hour < 12
           ? "morning"
@@ -1622,24 +1650,26 @@ export function computeAnalyticsFromDb(
       const shortLeft = lMin > 0 && lMin < SHORT_LATCH_THRESHOLD_MIN;
       const shortRight = rMin > 0 && rMin < SHORT_LATCH_THRESHOLD_MIN;
 
-      if (feedType === "left_only") incMap(bpLeftOnly, dStr, 1);
-      else if (feedType === "right_only") incMap(bpRightOnly, dStr, 1);
-      else incMap(bpBoth, dStr, 1);
-      if (lMin > 0) incMap(bpLeftLatches, dStr, 1);
-      if (rMin > 0) incMap(bpRightLatches, dStr, 1);
-      if (shortLeft) incMap(bpShortLeft, dStr, 1);
-      if (shortRight) incMap(bpShortRight, dStr, 1);
+      if (feedType !== null) {
+        if (feedType === "left_only") incMap(bpLeftOnly, dStr, 1);
+        else if (feedType === "right_only") incMap(bpRightOnly, dStr, 1);
+        else incMap(bpBoth, dStr, 1);
+        if (lMin > 0) incMap(bpLeftLatches, dStr, 1);
+        if (rMin > 0) incMap(bpRightLatches, dStr, 1);
+        if (shortLeft) incMap(bpShortLeft, dStr, 1);
+        if (shortRight) incMap(bpShortRight, dStr, 1);
 
-      bpSessions.push({
-        date: dStr,
-        hour: lp.hour,
-        period,
-        left_min: round2(lMin),
-        right_min: round2(rMin),
-        feed_type: feedType,
-        short_left_latch: shortLeft,
-        short_right_latch: shortRight,
-      });
+        bpSessions.push({
+          date: dStr,
+          hour: lp.hour,
+          period,
+          left_min: round2(lMin),
+          right_min: round2(rMin),
+          feed_type: feedType,
+          short_left_latch: shortLeft,
+          short_right_latch: shortRight,
+        });
+      }
 
       if (isInDaytimeWindow(lp.hour, lp.minute, dayWin)) {
         incMap(dayFeedsCount, dStr, 1);
@@ -1753,6 +1783,9 @@ export function computeAnalyticsFromDb(
           incMap(pumpRightMl, dStr, (vol * rDur) / durSum);
           incMap(pumpRightSessions, dStr, 1);
         }
+      } else if (vol > 0 || pSide === "both") {
+        incMap(pumpBothMl, dStr, vol);
+        incMap(pumpBothSessions, dStr, 1);
       }
     } else if (atype === "diaper_change") {
       const pee = Number(a.pee) || 0;
@@ -2128,8 +2161,10 @@ export function computeAnalyticsFromDb(
       avg_right_latch_min: rLatches > 0 ? round1(rMin / rLatches) : null,
       pump_left_ml: round1(pumpLeftMl.get(dStr) || 0),
       pump_right_ml: round1(pumpRightMl.get(dStr) || 0),
+      pump_both_ml: round1(pumpBothMl.get(dStr) || 0),
       pump_left_sessions: pumpLeftSessions.get(dStr) || 0,
       pump_right_sessions: pumpRightSessions.get(dStr) || 0,
+      pump_both_sessions: pumpBothSessions.get(dStr) || 0,
     };
   });
 
@@ -2145,6 +2180,7 @@ export function computeAnalyticsFromDb(
     let wLLatches = 0;
     let wRLatches = 0;
     let wShortL = 0;
+    let wShortR = 0;
     let wPumpL = 0;
     let wPumpR = 0;
     for (const r of chunk) {
@@ -2156,6 +2192,7 @@ export function computeAnalyticsFromDb(
       wLLatches += r.left_latches;
       wRLatches += r.right_latches;
       wShortL += r.short_left_count;
+      wShortR += r.short_right_count;
       wPumpL += r.pump_left_ml;
       wPumpR += r.pump_right_ml;
     }
@@ -2182,12 +2219,19 @@ export function computeAnalyticsFromDb(
       avg_right_latch_min: wRLatches > 0 ? round1(wRMin / wRLatches) : null,
       short_left_count: wShortL,
       short_left_pct: wLLatches > 0 ? round1((wShortL / wLLatches) * 100) : 0,
+      short_right_count: wShortR,
+      short_right_pct: wRLatches > 0 ? round1((wShortR / wRLatches) * 100) : 0,
       pump_left_ml: round1(wPumpL),
       pump_right_ml: round1(wPumpR),
     });
   }
 
-  const bpSummary = summarizeBreastPreference(breastPreferenceDaily, bpSessions, breastPreferenceDaily);
+  const bpSummary = summarizeBreastPreference(
+    breastPreferenceDaily,
+    bpSessions,
+    breastPreferenceDaily,
+    lastDateIsPartial
+  );
 
   // Growth
   const weightPts: GrowthPoint[] = [];
@@ -2446,6 +2490,43 @@ export function computeAnalyticsFromDb(
     estWeightKg = round2(latestWeight.value + (daysSinceWeigh * nightGainGDay) / 1000);
   }
 
+  const ntBedtimeMs = new Map<string, number>();
+  const ntBedtimeH = new Map<string, number>();
+  const ntBedtimeTime = new Map<string, string>();
+  const ntPreBedFeeds = new Map<string, number>();
+
+  for (const dStr of dateStrs) {
+    const [y, m, d] = dStr.split("-").map(Number);
+    const nextD = addCalendarDays(dStr, 1);
+    const [ny, nm, nd] = nextD.split("-").map(Number);
+    const winStartMs = localTimeMs(y, m, d, 20, 30, tzName);
+    const cutoffEndMs = localTimeMs(y, m, d, 22, 30, tzName);
+    const winEndMs = localTimeMs(ny, nm, nd, 3, 0, tzName);
+
+    let firstMatch: [number, number] | null = null;
+    let chosen: [number, number] | null = null;
+    for (const s of sleepIntervals) {
+      if (s[0] > winEndMs) break;
+      if (s[0] < winStartMs || s[1] <= cutoffEndMs) continue;
+      if (!firstMatch) firstMatch = s;
+      if (s[1] - s[0] >= 30 * 60_000) {
+        chosen = s;
+        break;
+      }
+    }
+    const bed = chosen ?? firstMatch;
+    if (bed) {
+      const lpBed = getLocalParts(bed[0], tzName);
+      const bedH =
+        lpBed.dateStr === dStr
+          ? lpBed.hour + lpBed.minute / 60
+          : 24 + lpBed.hour + lpBed.minute / 60;
+      ntBedtimeMs.set(dStr, bed[0]);
+      ntBedtimeH.set(dStr, round2(bedH));
+      ntBedtimeTime.set(dStr, lpBed.timeStr);
+    }
+  }
+
   const ntNightFeeds = new Map<string, NightFeedEvent[]>();
   const ntTankUp = new Map<string, string>();
   const ntDayFeedsCount = new Map<string, number>();
@@ -2489,20 +2570,33 @@ export function computeAnalyticsFromDb(
       }
     }
 
-    // Treat an initial 22:00-22:20 feed following a daytime (<22:00) feed as the bedtime tank-up
-    if (h >= 22 && h <= 22.34 && prevLp.dateStr === dStr && prevH < 22) {
-      ntTankUp.set(dStr, lp.timeStr);
-      continue;
-    }
-
     if (h >= 22 || h < 8) {
       const nightDate = h < 8 ? addCalendarDays(dStr, -1) : dStr;
+      const bedMs = ntBedtimeMs.get(nightDate);
+
+      if (bedMs !== undefined && curMs < bedMs) {
+        // Still awake before actual night-sleep onset: treat as late bedtime tank-up
+        ntTankUp.set(nightDate, lp.timeStr);
+        incMap(ntPreBedFeeds, nightDate, 1);
+        continue;
+      }
+      if (
+        bedMs === undefined &&
+        h >= 22 &&
+        h <= 22.34 &&
+        prevLp.dateStr === dStr &&
+        prevH < 22
+      ) {
+        ntTankUp.set(dStr, lp.timeStr);
+        continue;
+      }
+
       let arr = ntNightFeeds.get(nightDate);
       if (!arr) {
         arr = [];
         ntNightFeeds.set(nightDate, arr);
       }
-      const isFirstStretch = h >= 22 || h < 3 || arr.length === 0;
+      const isFirstStretch = arr.length === 0;
       arr.push({
         time: lp.timeStr,
         hour: round2(h),
@@ -2520,12 +2614,15 @@ export function computeAnalyticsFromDb(
   }
 
   const nightTrainerNights: NightTrainerNight[] = dateStrs
-    .filter((d) => ntNightFeeds.has(d))
+    .filter((d) => ntNightFeeds.has(d) || ntBedtimeH.has(d))
     .map((d) => {
       const dayGaps = ntDayGapsCount.get(d) || 0;
       const dayUnder2h = ntDayUnder2hCount.get(d) || 0;
       return {
         night_date: d,
+        bedtime_h: ntBedtimeH.get(d) ?? null,
+        bedtime_time: ntBedtimeTime.get(d) ?? null,
+        pre_bed_feeds_count: ntPreBedFeeds.get(d) || 0,
         feeds: ntNightFeeds.get(d) || [],
         had_tank_up: ntTankUp.has(d),
         tank_up_time: ntTankUp.get(d) ?? null,
@@ -2634,18 +2731,30 @@ export function computeAnalyticsFromDb(
         : bpSummary.trend === "stable"
         ? "Stable"
         : "Tracking";
-    const deltaPart =
+    const isLeftDom = bpSummary.dominant_side === "left";
+    const domShare = isLeftDom
+      ? round1(100 - bpSummary.recent7_right_share_pct)
+      : bpSummary.recent7_right_share_pct;
+    const domDelta =
       bpSummary.delta_7d_pts !== null
-        ? ` (${bpSummary.delta_7d_pts > 0 ? "+" : ""}${bpSummary.delta_7d_pts} pts vs prior 7d)`
+        ? isLeftDom
+          ? round1(-bpSummary.delta_7d_pts)
+          : bpSummary.delta_7d_pts
+        : null;
+    const deltaPart =
+      domDelta !== null
+        ? ` (${domDelta > 0 ? "+" : ""}${domDelta} pts vs prior 7d)`
         : "";
     const latchPart =
       bpSummary.avg_left_latch_min !== null && bpSummary.avg_right_latch_min !== null
         ? ` Avg latch: ${bpSummary.avg_left_latch_min}m L vs ${bpSummary.avg_right_latch_min}m R.`
         : "";
+    const sideWord = isLeftDom ? "left" : "right";
+    const onlyPct = isLeftDom ? bpSummary.left_only_pct : bpSummary.right_only_pct;
     insights.push({
       title: "Breast Preference",
       badge: `${sideLbl} · ${trendLbl}`,
-      text: `Last 7 full days averaged ${bpSummary.recent7_right_share_pct}% right-side nursing${deltaPart}. ${bpSummary.right_only_pct}% of tracked feeds were right-only.${latchPart}`,
+      text: `Last 7 full days averaged ${domShare}% ${sideWord}-side nursing${deltaPart}. ${onlyPct}% of tracked feeds were ${sideWord}-only.${latchPart}`,
     });
   }
 
@@ -2717,6 +2826,7 @@ export function computeAnalyticsFromDb(
       side_balance: sideBalance,
       breast_preference: {
         short_latch_threshold_min: SHORT_LATCH_THRESHOLD_MIN,
+        last_date_is_partial: lastDateIsPartial,
         daily: breastPreferenceDaily,
         weekly: breastPreferenceWeekly,
         sessions: bpSessions,

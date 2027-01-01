@@ -1420,6 +1420,7 @@ export function renderNightTrainerChart(
         night: n,
         feeds,
         minGap: gaps[0],
+        maxGap: gaps[gaps.length - 1],
         medGap,
         maxWake: wakes.length ? Math.max(...wakes) : null,
         wakes,
@@ -1449,7 +1450,7 @@ export function renderNightTrainerChart(
   const maxVal = Math.max(
     summary.weight_max_stretch_h,
     summary.target_min_h,
-    ...scoped.map((x) => Math.max(x.minGap, x.medGap)),
+    ...scoped.map((x) => Math.max(x.minGap, x.maxGap, x.medGap)),
     ...proj.map((p) => Math.max(p.projected_min_h, p.weight_cap_h))
   );
   const maxY = Math.ceil(maxVal + 0.75);
@@ -1506,6 +1507,22 @@ export function renderNightTrainerChart(
     if (barH > 0) {
       ctx.beginPath();
       ctx.roundRect(x, yMin, barW, barH, [3, 3, 0, 0]);
+      ctx.fill();
+    }
+
+    // Best (longest) stretch marker above min-gap bar
+    if (s.maxGap > s.minGap + 0.05) {
+      const yMax = yOf(s.maxGap);
+      ctx.strokeStyle = "rgba(124, 58, 237, 0.55)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(cx, yMin);
+      ctx.lineTo(cx, yMax);
+      ctx.stroke();
+
+      ctx.fillStyle = "#7C3AED";
+      ctx.beginPath();
+      ctx.arc(cx, yMax, 3.2, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -1617,11 +1634,16 @@ export function renderNightTrainerChart(
         : "Missed pre-22:00 tank-up";
       const dayStr =
         s.night.day_under_2h_pct !== null ? `${s.night.day_under_2h_pct}%` : "—";
+      const preBedStr =
+        s.night.pre_bed_feeds_count > 0
+          ? ` (${s.night.pre_bed_feeds_count} pre-bed feed${s.night.pre_bed_feeds_count > 1 ? "s" : ""} excluded)`
+          : "";
       return `<strong>Night of ${s.night.night_date}</strong>
-        <div>Min gap: ${fmtHoursMin(s.minGap)} · Median: ${fmtHoursMin(s.medGap)}</div>
+        <div>Min gap: ${fmtHoursMin(s.minGap)} · Best: ${fmtHoursMin(s.maxGap)} · Median: ${fmtHoursMin(s.medGap)}</div>
+        <div>Bedtime: ${escapeHtml(s.night.bedtime_time ?? "—")}${escapeHtml(preBedStr)}</div>
         <div>Feeds (${summary.scope === "first_stretch" ? "first stretch" : "whole night"}): ${s.feeds.length}</div>
         <div>Pre-feed wakes: ${wakeStr}</div>
-        <div>Tank-up (20:00–22:20): ${escapeHtml(tankStr)}</div>
+        <div>Tank-up (20:00–bedtime): ${escapeHtml(tankStr)}</div>
         <div>Prior day ≤2h gaps: ${dayStr}</div>`;
     } else {
       if (!proj.length) return null;
@@ -1631,6 +1653,151 @@ export function renderNightTrainerChart(
         <div>Target min interval: ${fmtHoursMin(p.projected_min_h)}</div>
         <div>Est. weight: ~${p.est_weight_kg} kg (cap ${p.weight_cap_h}h)</div>`;
     }
+  });
+}
+
+function fmtEveningClock(h: number): string {
+  const norm = ((h % 24) + 24) % 24;
+  const totalMin = Math.round(norm * 60) % 1440;
+  const hh = Math.floor(totalMin / 60);
+  const mm = totalMin % 60;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+export function renderBedtimeTrendChart(
+  canvasId: string,
+  nights: NightTrainerNight[],
+  targetBedtimeH: number
+): void {
+  const canvas = getCanvas(canvasId);
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pts = nights.filter(
+    (n): n is NightTrainerNight & { bedtime_h: number } => n.bedtime_h !== null
+  );
+
+  if (!pts.length) {
+    attachHover(canvas, () => null);
+    ctx.fillStyle = cssVar("--muted");
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No bedtime data in selected range", w / 2, h / 2);
+    return;
+  }
+
+  const pad = { left: 48, right: 18, top: 22, bottom: 32 };
+  const plotW = Math.max(100, w - pad.left - pad.right);
+  const plotH = Math.max(100, h - pad.top - pad.bottom);
+
+  const vals = pts.map((p) => p.bedtime_h);
+  const minY = Math.floor(Math.min(20.5, targetBedtimeH - 1, ...vals));
+  const maxY = Math.ceil(Math.max(23.5, targetBedtimeH + 1.5, ...vals));
+  const spanY = Math.max(1, maxY - minY);
+  const yOf = (val: number) => pad.top + plotH - ((val - minY) / spanY) * plotH;
+
+  // Grid & clock-time Y labels
+  ctx.strokeStyle = cssVar("--grid-line");
+  ctx.fillStyle = cssVar("--muted");
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "right";
+  for (let tick = minY; tick <= maxY; tick += 1) {
+    const y = yOf(tick);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    ctx.fillText(fmtEveningClock(tick), pad.left - 6, y + 4);
+  }
+
+  // Target bedtime line
+  const yTarget = yOf(targetBedtimeH);
+  ctx.save();
+  ctx.strokeStyle = "#2E9E6B";
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(pad.left, yTarget);
+  ctx.lineTo(pad.left + plotW, yTarget);
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = "#2E9E6B";
+  ctx.font = "10.5px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(`Target ${fmtEveningClock(targetBedtimeH)}`, pad.left + 6, yTarget - 5);
+
+  const slotW = plotW / pts.length;
+  const xOf = (idx: number) => pad.left + idx * slotW + slotW / 2;
+  const labelEvery = Math.max(1, Math.ceil(pts.length / 8));
+
+  // Subtle connecting line
+  ctx.strokeStyle = "rgba(100, 116, 139, 0.35)";
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  pts.forEach((p, idx) => {
+    const x = xOf(idx);
+    const y = yOf(p.bedtime_h);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // 7-night rolling average bedtime line
+  ctx.strokeStyle = "#3B82F6";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  pts.forEach((_, idx) => {
+    const start = Math.max(0, idx - 6);
+    const win = pts.slice(start, idx + 1);
+    const avg = win.reduce((s, x) => s + x.bedtime_h, 0) / win.length;
+    const x = xOf(idx);
+    const y = yOf(avg);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Per-night dots colored by target adherence
+  pts.forEach((p, idx) => {
+    const x = xOf(idx);
+    const y = yOf(p.bedtime_h);
+    const delta = p.bedtime_h - targetBedtimeH;
+    ctx.fillStyle = delta <= 0 ? "#2E9E6B" : delta <= 0.5 ? "#D97706" : "#E11D48";
+    ctx.beginPath();
+    ctx.arc(x, y, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (idx % labelEvery === 0 || idx === pts.length - 1) {
+      ctx.fillStyle = cssVar("--muted");
+      ctx.font = "10px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(p.night_date.slice(5), x, pad.top + plotH + 17);
+    }
+  });
+
+  attachHover(canvas, (mx) => {
+    if (mx < pad.left || mx > pad.left + plotW) return null;
+    const idx = Math.min(pts.length - 1, Math.max(0, Math.floor((mx - pad.left) / slotW)));
+    const p = pts[idx];
+    const diffMin = Math.round((p.bedtime_h - targetBedtimeH) * 60);
+    const deltaStr =
+      diffMin <= 0
+        ? diffMin === 0
+          ? "on time"
+          : `${Math.abs(diffMin)}m early`
+        : diffMin >= 60
+          ? `+${Math.floor(diffMin / 60)}h ${diffMin % 60}m late`
+          : `+${diffMin}m late`;
+    const parts = [
+      `<strong>Night of ${escapeHtml(p.night_date)}</strong>`,
+      `<div>• Bedtime: <strong>${escapeHtml(p.bedtime_time ?? fmtEveningClock(p.bedtime_h))}</strong> (${escapeHtml(deltaStr)})</div>`,
+    ];
+    if (p.pre_bed_feeds_count > 0) {
+      parts.push(`<div>• Late pre-bed feeds: ${p.pre_bed_feeds_count}</div>`);
+    }
+    if (p.feeds.length > 0) {
+      const best = Math.max(...p.feeds.map((f) => f.gap_h));
+      parts.push(`<div>• Best overnight stretch: ${fmtHoursMin(best)}</div>`);
+    }
+    return parts.join("");
   });
 }
 
@@ -1933,6 +2100,6 @@ export function renderLatchDurationChart(
     return `<strong>${escapeHtml(r.label)} (${escapeHtml(r.start_date)} → ${escapeHtml(r.end_date)})</strong>
       <div>• Left avg latch: ${r.avg_left_latch_min !== null ? `${r.avg_left_latch_min.toFixed(1)} min` : "—"}</div>
       <div>• Right avg latch: ${r.avg_right_latch_min !== null ? `${r.avg_right_latch_min.toFixed(1)} min` : "—"}</div>
-      <div>• Short left latches (&lt;3m): ${r.short_left_count} (${r.short_left_pct.toFixed(1)}%)</div>`;
+      <div>• Short latches (&lt;3m): ${r.short_left_count} L (${r.short_left_pct.toFixed(1)}%) · ${r.short_right_count} R (${r.short_right_pct.toFixed(1)}%)</div>`;
   });
 }

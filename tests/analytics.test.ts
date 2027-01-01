@@ -221,6 +221,67 @@ describe("action durations & WHO percentiles", () => {
     expect(estimateWeightMaxStretchH(null)).toBe(6.0);
   });
 
+  it("anchors Night Sleep Trainer to actual bedtime onset and excludes pre-bed feeds", async () => {
+    const wasmPath = path.join(ROOT, "node_modules", "sql.js", "dist", "sql-wasm.wasm");
+    const SQL = await initSqlJs({ locateFile: () => wasmPath });
+    const db = new SQL.Database();
+    try {
+      const birthMs = localTimeMs(2026, 9, 1, 8, 0, "Europe/London");
+      db.run(`CREATE TABLE babies (name TEXT, gender TEXT, birthday INTEGER, daytime_range TEXT, sleep_prediction_nap_count INTEGER);`);
+      db.run(`INSERT INTO babies VALUES ('Baby', 'boy', ?, '08:00-21:00', 4);`, [birthMs]);
+      db.run(`CREATE TABLE da_types (uid TEXT, title TEXT, color TEXT);`);
+      db.run(`CREATE TABLE groups (uid TEXT, title TEXT);`);
+      db.run(`CREATE TABLE growth (date_millis INTEGER, weight REAL, height REAL, head_size REAL, notes TEXT);`);
+      db.run(`INSERT INTO growth VALUES (?, 5.5, 58, 39, 'Health Visitor');`, [birthMs]);
+      db.run(`CREATE TABLE moments (date_millis INTEGER, description TEXT);`);
+      db.run(`CREATE TABLE daily_actions (
+        type TEXT, start_millis INTEGER, end_millis INTEGER, duration INTEGER,
+        left_duration INTEGER, right_duration INTEGER, side TEXT,
+        pee INTEGER, poo INTEGER, temperature REAL, volume REAL,
+        group_uid TEXT, notes TEXT, user_uid TEXT
+      );`);
+
+      const ts = (m: number, d: number, hh: number, mm: number) =>
+        localTimeMs(2026, m, d, hh, mm, "Europe/London");
+      const ins = (type: string, s: number, e: number, dur = 0) =>
+        db.run(
+          `INSERT INTO daily_actions VALUES (?, ?, ?, ?, 0, 0, '', 0, 0, 0, 0, '', '', 'u1');`,
+          [type, s, e, dur]
+        );
+
+      // Evening sleep 20:20-22:10 (ends before 22:30 cutoff, NOT bedtime)
+      ins("breastfeeding", ts(12, 31, 20, 15), ts(12, 31, 20, 20), 300_000);
+      ins("sleeping", ts(12, 31, 20, 20), ts(12, 31, 22, 10));
+      // Awake pre-bedtime feeds at 22:30 and 00:02
+      ins("breastfeeding", ts(12, 31, 22, 30), ts(12, 31, 22, 50), 1_200_000);
+      ins("breastfeeding", localTimeMs(2027, 1, 1, 0, 2, "Europe/London"), localTimeMs(2027, 1, 1, 0, 8, "Europe/London"), 360_000);
+      // Actual bedtime sleep 00:20-01:06 + feed + 01:11-05:58 + feed
+      ins("sleeping", localTimeMs(2027, 1, 1, 0, 20, "Europe/London"), localTimeMs(2027, 1, 1, 1, 6, "Europe/London"));
+      ins("breastfeeding", localTimeMs(2027, 1, 1, 1, 6, "Europe/London"), localTimeMs(2027, 1, 1, 1, 11, "Europe/London"), 300_000);
+      ins("sleeping", localTimeMs(2027, 1, 1, 1, 11, "Europe/London"), localTimeMs(2027, 1, 1, 5, 58, "Europe/London"));
+      ins("breastfeeding", localTimeMs(2027, 1, 1, 5, 58, "Europe/London"), localTimeMs(2027, 1, 1, 6, 6, "Europe/London"), 480_000);
+
+      const res = computeAnalyticsFromDb(db, "late-bed.db", "Europe/London");
+      const night = res.sleep.night_trainer.nights.find((n) => n.night_date === "2026-12-31");
+      expect(night).toBeDefined();
+      expect(night!.bedtime_time).toBe("00:20");
+      expect(night!.bedtime_h).toBeCloseTo(24.33, 1);
+      expect(night!.pre_bed_feeds_count).toBe(2);
+      expect(night!.feeds).toHaveLength(2);
+      expect(night!.feeds[0].time).toBe("01:06");
+      expect(night!.feeds[0].is_first_stretch).toBe(true);
+      expect(night!.feeds[1].time).toBe("05:58");
+
+      const summary = summarizeNightTrainer(res.sleep.night_trainer, [night!], {
+        scope: "whole_night",
+      });
+      expect(summary.latest_min_gap_h).toBeCloseTo(1.07, 1);
+      expect(summary.latest_max_gap_h).toBeCloseTo(4.87, 1);
+    } finally {
+      db.close();
+    }
+  });
+
   it("compares breastfeeding efficiency in early vs recent and custom date modes", () => {
     const sessions = [
       { date: "2025-01-01", dur_min: 20 },
@@ -275,8 +336,10 @@ describe("action durations & WHO percentiles", () => {
         avg_right_latch_min: null,
         pump_left_ml: 20,
         pump_right_ml: 10,
+        pump_both_ml: 0,
         pump_left_sessions: 1,
         pump_right_sessions: 1,
+        pump_both_sessions: 0,
       };
     };
 
@@ -347,6 +410,30 @@ describe("action durations & WHO percentiles", () => {
     const improving = summarizeBreastPreference(improvingDaily, sessions, improvingDaily);
     expect(improving.delta_7d_pts).toBeCloseTo(-12, 1);
     expect(improving.trend).toBe("improving");
+
+    // Left-preference recovery into balanced: prior 7d 42% R -> recent 7d 49% R
+    const leftRecoveryDaily: BreastPreferenceDaily[] = [
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 1, 58, 42, 3, 0, 1)),
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 8, 51, 49, 1, 1, 2)),
+      makeDay(15, 10, 10, 0, 0, 1),
+    ];
+    const leftRecovery = summarizeBreastPreference(leftRecoveryDaily, sessions, leftRecoveryDaily);
+    expect(leftRecovery.dominant_side).toBe("balanced");
+    expect(leftRecovery.trend).toBe("improving");
+
+    // Left-preference worsening: prior 7d 48% R -> recent 7d 34% R
+    const leftWorseningDaily: BreastPreferenceDaily[] = [
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 1, 52, 48, 1, 1, 2)),
+      ...Array.from({ length: 7 }, (_, i) => makeDay(i + 8, 66, 34, 3, 0, 1)),
+      makeDay(15, 10, 10, 0, 0, 1),
+    ];
+    const leftWorsening = summarizeBreastPreference(leftWorseningDaily, sessions, leftWorseningDaily);
+    expect(leftWorsening.dominant_side).toBe("left");
+    expect(leftWorsening.trend).toBe("worsening");
+
+    // Complete last day (lastDateIsPartial = false) includes final day in recent7
+    const fullDayCheck = summarizeBreastPreference(worseningDaily, sessions, worseningDaily, false);
+    expect(fullDayCheck.recent7_right_share_pct).not.toBe(worsening.recent7_right_share_pct);
   });
 });
 
@@ -412,10 +499,19 @@ describe("synthetic sql.js breast preference integration", () => {
       }
     };
 
-    // Case 1: pumping logged with side='left' / 'right'
+    // Case 1: pumping logged with side='left' / 'right' plus 'both' and untimed side-less bf
     const dbSide = new SQL.Database();
     try {
       seedCommon(dbSide, false);
+      const extraMs = localTimeMs(2026, 9, 10, 18, 0, "Europe/London");
+      dbSide.run(
+        `INSERT INTO daily_actions VALUES ('pump', ?, ?, 300000, 0, 0, 'both', 0, 0, 0, 120, '', '', 'u1');`,
+        [extraMs, extraMs + 300_000]
+      );
+      dbSide.run(
+        `INSERT INTO daily_actions VALUES ('breastfeeding', ?, ?, 0, 0, 0, '', 0, 0, 0, 0, '', '', 'u1');`,
+        [extraMs + 600_000, extraMs + 900_000]
+      );
       const res = computeAnalyticsFromDb(dbSide, "synthetic-side.db", "Europe/London");
       const bp = res.feeding.breast_preference;
       expect(bp.daily.length).toBe(15);
@@ -425,6 +521,8 @@ describe("synthetic sql.js breast preference integration", () => {
       expect(bp.summary.pumping.has_side_data).toBe(true);
       expect(bp.summary.pumping.left_ml).toBe(750);
       expect(bp.summary.pumping.right_ml).toBe(450);
+      expect(bp.summary.pumping.both_sessions).toBe(1);
+      expect(bp.summary.pumping.both_ml).toBe(120);
       expect(res.insights.some((i) => i.title === "Breast Preference")).toBe(true);
       expect(Number.isNaN(bp.summary.recent7_right_share_pct ?? 0)).toBe(false);
     } finally {

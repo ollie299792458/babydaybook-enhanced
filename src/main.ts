@@ -13,6 +13,7 @@ import {
   escapeHtml,
   formatHours,
   renderActogram,
+  renderBedtimeTrendChart,
   renderBottleUptakeChart,
   renderBreastPreferenceMixChart,
   renderBreastPreferenceTrendChart,
@@ -67,6 +68,7 @@ const state: {
   bfCompareDate: string | null;
   nightScope: NightTrainerScope;
   nightTargetOverrideH: number | null;
+  bedtimeTargetH: number;
   actogramLayers: Set<string>;
 } = {
   data: null,
@@ -84,6 +86,7 @@ const state: {
   bfCompareDate: savedBfCompareDate && /^\d{4}-\d{2}-\d{2}$/.test(savedBfCompareDate) ? savedBfCompareDate : null,
   nightScope: "whole_night",
   nightTargetOverrideH: null,
+  bedtimeTargetH: 22,
   actogramLayers: new Set([
     "sleeping",
     "breastfeeding",
@@ -470,7 +473,7 @@ function renderNightTrainerOnly(): void {
   bannerEl.classList.toggle("nap-banner-change", isEase);
 
   const scopeLabel =
-    state.nightScope === "first_stretch" ? "First Stretch (22:00–03:00)" : "Whole Night (22:00–08:00)";
+    state.nightScope === "first_stretch" ? "First Stretch (after bedtime)" : "Whole Night (bedtime–08:00)";
   const badgeText = isStepUp
     ? "Ready to Step Up"
     : isEase
@@ -498,12 +501,17 @@ function renderNightTrainerOnly(): void {
   const wb = summary.wake_buckets;
   const medWakeStr =
     summary.median_pre_feed_wake_min !== null ? `${summary.median_pre_feed_wake_min}m` : "—";
-  const tankSub = `${summary.tank_up_nights}/${summary.total_nights} nights had 20:00–22:20 feed`;
+  const tankSub = `${summary.tank_up_nights}/${summary.total_nights} nights had tank-up`;
 
   const paceLabel =
     summary.readiness === "step_up"
       ? `+30m every ${summary.projection_step_days}d`
       : `+15m every ${summary.projection_step_days}d`;
+
+  const latestStretchSub =
+    summary.latest_min_gap_h !== null && summary.latest_max_gap_h !== null
+      ? `Latest: min ${fmtMinDurH(summary.latest_min_gap_h)} · best ${fmtMinDurH(summary.latest_max_gap_h)}`
+      : `${summary.compliant_feeds}/${summary.total_feeds} feeds ≥ target`;
 
   getEl("nightTrainerKpis").innerHTML = `
     <div class="mini-stat">
@@ -514,7 +522,7 @@ function renderNightTrainerOnly(): void {
     <div class="mini-stat">
       <div class="label">Night Compliance</div>
       <div class="val">${summary.compliance_pct}%</div>
-      <div class="label">${summary.compliant_feeds}/${summary.total_feeds} feeds &ge; target · avg ${summary.avg_night_feeds}/night</div>
+      <div class="label">${summary.compliant_feeds}/${summary.total_feeds} feeds &ge; target · ${escapeHtml(latestStretchSub)}</div>
     </div>
     <div class="mini-stat">
       <div class="label">Pre-Feed Wake Effort</div>
@@ -592,6 +600,76 @@ function renderNightTrainerOnly(): void {
   }
 }
 
+function renderBedtimeTrackerOnly(): void {
+  const data = state.data;
+  if (!data) return;
+  const nightsSlice = sliceByRange(data.sleep.night_trainer.nights);
+  const withBed = nightsSlice.filter(
+    (n): n is typeof n & { bedtime_h: number } => n.bedtime_h !== null
+  );
+  const targetH = state.bedtimeTargetH;
+  const fmtClock = (h: number): string => formatHourClock(h);
+
+  const onTimeCount = withBed.filter((n) => n.bedtime_h <= targetH + 1e-6).length;
+  const onTimePct = withBed.length ? ((onTimeCount / withBed.length) * 100).toFixed(0) : "—";
+
+  const sortedH = withBed.map((n) => n.bedtime_h).sort((a, b) => a - b);
+  const qVal = (q: number): number | null => {
+    if (!sortedH.length) return null;
+    const pos = (sortedH.length - 1) * q;
+    const lo = Math.floor(pos);
+    const hi = Math.min(sortedH.length - 1, lo + 1);
+    return sortedH[lo] * (1 - (pos - lo)) + sortedH[hi] * (pos - lo);
+  };
+  const medBed = qVal(0.5);
+  const p25Bed = qVal(0.25);
+  const p75Bed = qVal(0.75);
+
+  const latest = withBed.length ? withBed[withBed.length - 1] : null;
+  const latestDiffMin = latest ? Math.round((latest.bedtime_h - targetH) * 60) : null;
+  const fmtDiff = (m: number): string => {
+    if (m <= 0) return m === 0 ? "On time" : `${Math.abs(m)}m early`;
+    return m >= 60 ? `+${Math.floor(m / 60)}h ${m % 60}m late` : `+${m}m late`;
+  };
+
+  const lateDiffs = withBed
+    .map((n) => (n.bedtime_h - targetH) * 60)
+    .filter((d) => d > 0);
+  const avgLateMin = lateDiffs.length
+    ? Math.round(lateDiffs.reduce((s, x) => s + x, 0) / lateDiffs.length)
+    : 0;
+  const avgLateStr =
+    lateDiffs.length === 0
+      ? "0m"
+      : avgLateMin >= 60
+        ? `${Math.floor(avgLateMin / 60)}h ${avgLateMin % 60}m`
+        : `${avgLateMin}m`;
+
+  getEl("bedtimeKpiGrid").innerHTML = `
+    <div class="mini-stat">
+      <div class="label">On-Time Bedtimes</div>
+      <div class="val">${withBed.length ? `${onTimePct}%` : "—"}</div>
+      <div class="label">${onTimeCount}/${withBed.length} nights &le; ${fmtClock(targetH)}</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Median Bedtime</div>
+      <div class="val">${medBed !== null ? fmtClock(medBed) : "—"}</div>
+      <div class="label">${p25Bed !== null && p75Bed !== null ? `IQR: ${fmtClock(p25Bed)}–${fmtClock(p75Bed)}` : "Needs more nights"}</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Latest Night (${latest ? escapeHtml(latest.night_date.slice(5)) : "—"})</div>
+      <div class="val" style="color:${latestDiffMin !== null && latestDiffMin > 30 ? "#e11d48" : latestDiffMin !== null && latestDiffMin > 0 ? "#d97706" : "var(--accent)"}">${latest?.bedtime_time ?? "—"}</div>
+      <div class="label">${latestDiffMin !== null ? fmtDiff(latestDiffMin) : "No data"}${latest && latest.pre_bed_feeds_count > 0 ? ` · ${latest.pre_bed_feeds_count} pre-bed feed${latest.pre_bed_feeds_count > 1 ? "s" : ""}` : ""}</div>
+    </div>
+    <div class="mini-stat">
+      <div class="label">Avg Late Offset</div>
+      <div class="val">${avgLateStr}</div>
+      <div class="label">${lateDiffs.length} late night${lateDiffs.length === 1 ? "" : "s"} past ${fmtClock(targetH)}</div>
+    </div>`;
+
+  renderBedtimeTrendChart("bedtimeTrendCanvas", nightsSlice, targetH);
+}
+
 function renderSleepTab(): void {
   const data = state.data;
   if (!data) return;
@@ -599,6 +677,7 @@ function renderSleepTab(): void {
   const milestoneDates = new Set(data.milestones_and_health.moments.map((m) => m.date));
 
   renderNightTrainerOnly();
+  renderBedtimeTrackerOnly();
   renderNapAdvisorOnly();
 
   renderStackedBarChart(
@@ -678,7 +757,12 @@ function renderBreastPreferenceSection(): void {
     state.range === "all" || !cutoffDate
       ? bp.sessions
       : bp.sessions.filter((s) => s.date >= cutoffDate);
-  const summary = summarizeBreastPreference(slicedDaily, slicedSessions, bp.daily);
+  const summary = summarizeBreastPreference(
+    slicedDaily,
+    slicedSessions,
+    bp.daily,
+    bp.last_date_is_partial
+  );
   const milestoneDates = new Set(data.milestones_and_health.moments.map((m) => m.date));
 
   // Status banner
@@ -716,17 +800,46 @@ function renderBreastPreferenceSection(): void {
     badgeClass = "bp-badge-good";
   }
 
-  const recentTxt =
+  const isLeftDom = summary.dominant_side === "left";
+  const domWord = isLeftDom ? "left" : "right";
+  const domWordCap = isLeftDom ? "Left" : "Right";
+  const domRecentPct =
     summary.recent7_right_share_pct !== null
-      ? `${summary.recent7_right_share_pct.toFixed(1)}% right`
-      : `${summary.right_share_pct.toFixed(1)}% right`;
-  const deltaTxt =
+      ? isLeftDom
+        ? 100 - summary.recent7_right_share_pct
+        : summary.recent7_right_share_pct
+      : null;
+  const domPriorPct =
+    summary.prior7_right_share_pct !== null
+      ? isLeftDom
+        ? 100 - summary.prior7_right_share_pct
+        : summary.prior7_right_share_pct
+      : null;
+  const domRangePct = isLeftDom ? summary.left_share_pct : summary.right_share_pct;
+  const domDeltaPts =
     summary.delta_7d_pts !== null
-      ? ` · ${summary.delta_7d_pts > 0 ? "+" : ""}${summary.delta_7d_pts.toFixed(1)} pts vs prior 7 full days (${summary.prior7_right_share_pct?.toFixed(1)}%)`
+      ? isLeftDom
+        ? -summary.delta_7d_pts
+        : summary.delta_7d_pts
+      : null;
+  const domSlope =
+    summary.slope_14d_pts_per_week !== null
+      ? isLeftDom
+        ? -summary.slope_14d_pts_per_week
+        : summary.slope_14d_pts_per_week
+      : null;
+
+  const recentTxt =
+    domRecentPct !== null
+      ? `${domRecentPct.toFixed(1)}% ${domWord}`
+      : `${domRangePct.toFixed(1)}% ${domWord}`;
+  const deltaTxt =
+    domDeltaPts !== null
+      ? ` · ${domDeltaPts > 0 ? "+" : ""}${domDeltaPts.toFixed(1)} pts vs prior 7 full days (${domPriorPct?.toFixed(1)}%)`
       : "";
   const slopeTxt =
-    summary.slope_14d_pts_per_week !== null
-      ? ` · 14d slope: ${summary.slope_14d_pts_per_week > 0 ? "+" : ""}${summary.slope_14d_pts_per_week.toFixed(1)} pts/wk`
+    domSlope !== null
+      ? ` · 14d slope: ${domSlope > 0 ? "+" : ""}${domSlope.toFixed(1)} pts/wk`
       : "";
 
   bannerEl.innerHTML = `
@@ -748,23 +861,27 @@ function renderBreastPreferenceSection(): void {
 
   // KPI grid
   const deltaKpiVal =
-    summary.delta_7d_pts !== null
-      ? `${summary.delta_7d_pts > 0 ? "+" : ""}${summary.delta_7d_pts.toFixed(1)} pts`
+    domDeltaPts !== null
+      ? `${domDeltaPts > 0 ? "+" : ""}${domDeltaPts.toFixed(1)} pts`
       : "—";
   const slopeSub =
-    summary.slope_14d_pts_per_week !== null
-      ? `14d trend ${summary.slope_14d_pts_per_week > 0 ? "+" : ""}${summary.slope_14d_pts_per_week.toFixed(1)} pts/wk`
+    domSlope !== null
+      ? `14d trend ${domSlope > 0 ? "+" : ""}${domSlope.toFixed(1)} pts/wk`
       : "Needs ≥4d for slope";
   const avgLatchText =
     summary.avg_left_latch_min !== null || summary.avg_right_latch_min !== null
       ? `${summary.avg_left_latch_min !== null ? `${summary.avg_left_latch_min}m` : "—"} L vs ${summary.avg_right_latch_min !== null ? `${summary.avg_right_latch_min}m` : "—"} R`
       : "—";
+  const domOnlyPct = isLeftDom ? summary.left_only_pct : summary.right_only_pct;
+  const shortWeakLabel = isLeftDom
+    ? `${summary.short_right_count} short R (&lt;${bp.short_latch_threshold_min}m, ${summary.short_right_pct}%)`
+    : `${summary.short_left_count} short L (&lt;${bp.short_latch_threshold_min}m, ${summary.short_left_pct}%)`;
 
   getEl("bpKpiGrid").innerHTML = `
     <div class="mini-stat">
-      <div class="label">Last 7d Right Share</div>
-      <div class="val">${summary.recent7_right_share_pct !== null ? `${summary.recent7_right_share_pct.toFixed(1)}%` : "—"}</div>
-      <div class="label">${summary.prior7_right_share_pct !== null ? `Prior 7d: ${summary.prior7_right_share_pct.toFixed(1)}%` : "Range: " + summary.right_share_pct.toFixed(1) + "%"}</div>
+      <div class="label">Last 7d ${domWordCap} Share</div>
+      <div class="val">${domRecentPct !== null ? `${domRecentPct.toFixed(1)}%` : "—"}</div>
+      <div class="label">${domPriorPct !== null ? `Prior 7d: ${domPriorPct.toFixed(1)}%` : "Range: " + domRangePct.toFixed(1) + "%"}</div>
     </div>
     <div class="mini-stat">
       <div class="label">7d Change vs Prior</div>
@@ -772,14 +889,14 @@ function renderBreastPreferenceSection(): void {
       <div class="label">${slopeSub}</div>
     </div>
     <div class="mini-stat">
-      <div class="label">Right-Only Feeds</div>
-      <div class="val">${summary.right_only_pct.toFixed(1)}%</div>
+      <div class="label">${domWordCap}-Only Feeds</div>
+      <div class="val">${domOnlyPct.toFixed(1)}%</div>
       <div class="label">${summary.right_only_count} R-only · ${summary.both_count} Both · ${summary.left_only_count} L-only</div>
     </div>
     <div class="mini-stat">
       <div class="label">Avg Latch Duration</div>
       <div class="val">${avgLatchText}</div>
-      <div class="label">${summary.left_sessions} L / ${summary.right_sessions} R latches · ${summary.short_left_count} short L (&lt;${bp.short_latch_threshold_min}m, ${summary.short_left_pct}%)</div>
+      <div class="label">${summary.left_sessions} L / ${summary.right_sessions} R latches · ${shortWeakLabel}</div>
     </div>`;
 
   // Daily trend chart
@@ -814,7 +931,7 @@ function renderBreastPreferenceSection(): void {
             <div class="mini-balance-left" style="width:${p.feeds ? lShare : 50}%"></div>
             <div class="mini-balance-right" style="width:${p.feeds ? rShare : 50}%"></div>
           </div>
-          <div class="p-sub">${p.feeds} feeds · ${p.right_only_pct}% R-only · ${p.short_left_count} short L</div>
+          <div class="p-sub">${p.feeds} feeds · ${isLeftDom ? `${p.left_only_pct}% L-only · ${p.short_right_count} short R` : `${p.right_only_pct}% R-only · ${p.short_left_count} short L`}</div>
           <div class="p-sub">Avg latch: ${latchTxt}</div>
         </div>`;
     })
@@ -824,9 +941,13 @@ function renderBreastPreferenceSection(): void {
   const p = summary.pumping;
   const pumpEl = getEl("bpPumpCard");
   if (!p.has_side_data) {
+    const bothNote =
+      p.both_sessions > 0
+        ? ` ${p.both_sessions} pumping sessions (${Math.round(p.both_ml)} mL) in this range were logged as Both/untagged.`
+        : "";
     pumpEl.innerHTML = `
       <div class="bp-pump-note">
-        No side-tagged pumping sessions found in the selected range. Once pumping entries include a side (Left/Right) or side-by-side volumes/durations, left vs right output and compensation vs nursing share will appear here.
+        No side-tagged pumping sessions found in the selected range.${bothNote} Once pumping entries include a side (Left/Right) or side-by-side volumes/durations, left vs right output and compensation vs nursing share will appear here.
       </div>`;
   } else {
     const pLeftPct = (p.left_share_pct ?? 50).toFixed(1);
@@ -836,6 +957,10 @@ function renderBreastPreferenceSection(): void {
     const compNote =
       diffPts !== null
         ? `Left share is ${Number(diffPts) >= 0 ? "+" : ""}${diffPts} pts vs nursed Left share (${summary.left_share_pct.toFixed(1)}%).`
+        : "";
+    const excludedNote =
+      p.both_sessions > 0
+        ? ` Based on ${p.left_sessions + p.right_sessions} side-tagged sessions (${p.both_sessions} logged as Both / ${Math.round(p.both_ml)} mL excluded).`
         : "";
     pumpEl.innerHTML = `
       <div class="balance-bar" style="margin-top:0">
@@ -854,7 +979,7 @@ function renderBreastPreferenceSection(): void {
           <div class="label">${p.right_sessions} sessions · ${p.avg_right_ml !== null ? `${p.avg_right_ml} mL/avg` : "—"}</div>
         </div>
       </div>
-      ${compNote ? `<p class="card-desc" style="margin-top:8px">${compNote}</p>` : ""}`;
+      ${compNote || excludedNote ? `<p class="card-desc" style="margin-top:8px">${compNote}${excludedNote}</p>` : ""}`;
   }
 }
 
@@ -1495,6 +1620,13 @@ function bindUI(): void {
     renderNightTrainerOnly();
   });
 
+  const bedtimeTargetSel = getEl("bedtimeTargetSelect") as HTMLSelectElement;
+  bedtimeTargetSel.value = String(state.bedtimeTargetH);
+  bedtimeTargetSel.addEventListener("change", () => {
+    state.bedtimeTargetH = Number(bedtimeTargetSel.value);
+    renderBedtimeTrackerOnly();
+  });
+
   const napNightSel = getEl("napNightContGap") as HTMLSelectElement;
   const napGapSel = getEl("napMergeGap") as HTMLSelectElement;
   const napMinSel = getEl("napMinDur") as HTMLSelectElement;
@@ -1645,15 +1777,21 @@ function bindUI(): void {
   window.addEventListener("focus", () => {
     void checkForNewerDevDb();
   });
+  window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      void checkForNewerDevDb();
+    }
+  }, 15_000);
 }
 
 let devDbEnabled = false;
 let devDbSignature: string | null = null;
 let devDbSyncInFlight = false;
 let lastDevMetaCheckMs = 0;
+let syncFlashTimer: number | null = null;
 
 async function checkForNewerDevDb(): Promise<void> {
-  if (!devDbEnabled || devDbSyncInFlight || Date.now() - lastDevMetaCheckMs < 10_000) {
+  if (!devDbEnabled || devDbSyncInFlight || Date.now() - lastDevMetaCheckMs < 1_500) {
     return;
   }
   lastDevMetaCheckMs = Date.now();
@@ -1664,10 +1802,21 @@ async function checkForNewerDevDb(): Promise<void> {
     if (!meta.file || typeof meta.size !== "number" || typeof meta.mtimeMs !== "number") return;
     const sig = `${meta.file}:${meta.size}:${Math.round(meta.mtimeMs)}`;
     if (sig !== devDbSignature) {
-      await loadLatestDevDb();
+      const ok = await loadLatestDevDb();
+      if (ok) {
+        const refreshBtn = getEl("refreshDevDbBtn") as HTMLButtonElement;
+        if (syncFlashTimer !== null) {
+          window.clearTimeout(syncFlashTimer);
+        }
+        refreshBtn.textContent = `✓ Synced ${meta.file}`;
+        syncFlashTimer = window.setTimeout(() => {
+          refreshBtn.textContent = "🔄 Refresh Data";
+          syncFlashTimer = null;
+        }, 3_500);
+      }
     }
   } catch {
-    // Ignore transient network errors during focus check
+    // Ignore transient network errors during auto-refresh check
   }
 }
 

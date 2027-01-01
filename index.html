@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Baby Daybook Enhanced — Analytics</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
 </head>
 <body>
   <div class="app-shell">
@@ -112,13 +113,13 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2>Night Sleep Trainer (22:00–08:00)</h2>
-                <p class="card-desc">Gradually stretches minimum time between night feeds (no cluster-feed merging — every wake counts), capped by estimated weight and paced by pre-feed settling wakes.</p>
+                <h2>Night Sleep Trainer (Bedtime–08:00)</h2>
+                <p class="card-desc">Gradually stretches minimum time between overnight feeds after actual sleep onset (pre-bedtime awake feeds count as late tank-ups, never penalized as night wakes), capped by estimated weight and paced by pre-feed settling wakes.</p>
               </div>
               <div class="night-header-controls">
                 <div class="segmented" id="nightScopeSelector" role="group" aria-label="Night trainer scope">
-                  <button type="button" class="seg-btn active" data-scope="whole_night">Whole Night (22:00–08:00)</button>
-                  <button type="button" class="seg-btn" data-scope="first_stretch">First Stretch (22:00–03:00)</button>
+                  <button type="button" class="seg-btn active" data-scope="whole_night">Whole Night</button>
+                  <button type="button" class="seg-btn" data-scope="first_stretch">First Stretch</button>
                 </div>
                 <select id="nightTargetSelect" class="select-control" aria-label="Night minimum feed target">
                   <option value="auto" selected>Target: Auto (Recommended)</option>
@@ -146,6 +147,7 @@
               <div class="legend-inline">
                 <span><i class="dot" style="background:#2E9E6B"></i>Met Target</span>
                 <span><i class="dot" style="background:#D97706"></i>Short Gap</span>
+                <span><i class="dot" style="background:#7C3AED"></i>Best Gap</span>
                 <span><i class="line-swatch" style="background:#3B82F6"></i>Median Gap</span>
                 <span><i class="line-swatch" style="background:#2E9E6B"></i>21d Projection</span>
                 <span><i class="line-swatch" style="background:#64748B"></i>Weight Cap</span>
@@ -158,6 +160,34 @@
             <div class="night-daytime-footer">
               <div class="night-sub-card" id="nightDayImpactCard"></div>
               <div class="night-sub-card" id="nightDayPreviewCard"></div>
+            </div>
+          </div>
+
+          <div class="card" id="bedtimeTrackerCard">
+            <div class="card-header">
+              <div>
+                <h2>Bedtime On-Time Tracker</h2>
+                <p class="card-desc">Tracks actual night-sleep onset vs your target bedtime, separate from overnight feed-stretch compliance.</p>
+              </div>
+              <div class="night-header-controls">
+                <select id="bedtimeTargetSelect" class="select-control" aria-label="Target bedtime">
+                  <option value="21">Target: 21:00</option>
+                  <option value="21.5">Target: 21:30</option>
+                  <option value="22" selected>Target: 22:00</option>
+                  <option value="22.5">Target: 22:30</option>
+                  <option value="23">Target: 23:00</option>
+                </select>
+                <div class="legend-inline">
+                  <span><i class="dot" style="background:#2E9E6B"></i>On time</span>
+                  <span><i class="dot" style="background:#D97706"></i>&le;30m late</span>
+                  <span><i class="dot" style="background:#E11D48"></i>&gt;30m late</span>
+                  <span><i class="line-swatch" style="background:#3B82F6"></i>7d Avg</span>
+                </div>
+              </div>
+            </div>
+            <div class="nap-kpi-grid" id="bedtimeKpiGrid"></div>
+            <div class="canvas-wrap">
+              <canvas id="bedtimeTrendCanvas"></canvas>
             </div>
           </div>
 
@@ -325,7 +355,7 @@
                 <div class="card-header" style="margin-bottom: 8px">
                   <div>
                     <h3>Weekly Feed Mix (Right-Only vs Both vs Left-Only)</h3>
-                    <p class="card-desc">A rising right-only share signals growing left-side avoidance.</p>
+                    <p class="card-desc">A rising single-side share signals growing avoidance of the opposite breast.</p>
                   </div>
                   <div class="legend-inline">
                     <span><i class="dot" style="background:#D9467A"></i>Left-only</span>

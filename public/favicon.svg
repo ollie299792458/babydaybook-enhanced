@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2F6F5E" />
+      <stop offset="100%" stop-color="#1F5245" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#bg)" />
+  <!-- Crescent moon (sleep) -->
+  <path
+    d="M31.5 14a13.5 13.5 0 1 0 11.7 20.2A10.5 10.5 0 1 1 31.5 14z"
+    fill="#F8FAFC"
+  />
+  <!-- 4-point star -->
+  <path
+    d="M44 13l1.6 4.4L50 19l-4.4 1.6L44 25l-1.6-4.4L38 19l4.4-1.6z"
+    fill="#FBBF24"
+  />
+  <!-- Rising growth curve sparkline -->
+  <path
+    d="M14 48c8-2 13-7 20-8s10-5 17-10"
+    fill="none"
+    stroke="#A7F3D0"
+    stroke-width="3.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="51" cy="30" r="3.5" fill="#FBBF24" />
+</svg>
